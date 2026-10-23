@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import shutil
 from collections.abc import Awaitable, Callable
@@ -39,6 +40,7 @@ class GatewaySettings:
     binary: str = "codex"
     timeout_seconds: float = 120
     fallback_models: tuple[str, ...] = ()
+    azure_deployment: str | None = None
 
     def __post_init__(self) -> None:
         if not self.model.strip() or self.effort not in {
@@ -50,7 +52,11 @@ class GatewaySettings:
             "ultra",
         }:
             raise ValueError("Gateway의 model과 effort를 명시해야 합니다.")
-        if len(self.api_key) < 24 or not self.api_key.isascii():
+        if (
+            len(self.api_key) < 24
+            or not self.api_key.isascii()
+            or self.api_key == "replace-with-a-random-key-at-least-24-chars"
+        ):
             raise ValueError("Gateway 전용 ASCII API key가 24자 이상이어야 합니다.")
         if not math.isfinite(self.timeout_seconds) or not 0 < self.timeout_seconds <= 900:
             raise ValueError("Gateway timeout은 0초 초과 900초 이하여야 합니다.")
@@ -61,6 +67,10 @@ class GatewaySettings:
             or len({self.model, *self.fallback_models}) != len(self.fallback_models) + 1
         ):
             raise ValueError("Gateway fallback 모델은 중복 없는 모델 이름이어야 합니다.")
+        if self.azure_deployment is not None and re.fullmatch(
+            r"[A-Za-z0-9._-]{1,64}", self.azure_deployment,
+        ) is None:
+            raise ValueError("Azure deployment 이름이 올바르지 않습니다.")
 
     @classmethod
     def from_environment(cls) -> GatewaySettings:
@@ -79,6 +89,7 @@ class GatewaySettings:
             binary=os.environ.get("LOCAL_CODEX_GATEWAY_BINARY", "codex"),
             timeout_seconds=float(os.environ.get("LOCAL_CODEX_GATEWAY_TIMEOUT", "120")),
             fallback_models=tuple(fallback_models),
+            azure_deployment=os.environ.get("LOCAL_CODEX_GATEWAY_AZURE_DEPLOYMENT") or None,
         )
 
 
@@ -148,7 +159,10 @@ def create_app(
                 raise GatewayError(403, "loopback_only", "로컬 연결만 허용합니다.")
             if request.headers.get("origin") is not None:
                 raise GatewayError(403, "server_only", "브라우저 직접 호출은 허용하지 않습니다.")
+            azure_request = request.url.path.startswith("/openai/deployments/")
             supplied = request.headers.get("authorization", "")
+            if azure_request and not supplied:
+                supplied = "Bearer " + request.headers.get("api-key", "")
             if not secrets.compare_digest(
                 supplied.encode("utf-8"),
                 ("Bearer " + selected.api_key).encode("ascii"),
@@ -171,6 +185,7 @@ def create_app(
             "model": selected.model,
             "effort": selected.effort,
             "model_priority": [selected.model, *selected.fallback_models],
+            "azure_deployment": selected.azure_deployment,
             "scope": "local-test-only",
             "embeddings": False,
         }
@@ -182,8 +197,7 @@ def create_app(
             "data": [{"id": selected.model, "object": "model", "owned_by": "local-codex-test"}],
         }
 
-    @app.post("/v1/chat/completions")
-    async def chat(request: Request) -> dict[str, Any]:
+    async def complete_chat(request: Request, *, client_model: str) -> dict[str, Any]:
         body = bytearray()
         async for chunk in request.stream():
             body.extend(chunk)
@@ -195,7 +209,11 @@ def create_app(
             raise GatewayError(400, "invalid_json", "JSON 요청이 필요합니다.") from None
         if not isinstance(payload, dict):
             raise GatewayError(400, "invalid_request", "JSON object 요청이 필요합니다.")
-        prepared = prepare_chat(payload, model=selected.model, effort=selected.effort)
+        if payload.get("model") != client_model:
+            raise GatewayError(400, "invalid_request_error", "설정된 모델만 사용할 수 있습니다.")
+        prepared = prepare_chat(
+            {**payload, "model": selected.model}, model=selected.model, effort=selected.effort,
+        )
         task = asyncio.ensure_future(run(prepared))
         disconnected = asyncio.create_task(_watch_disconnect(request))
         try:
@@ -217,6 +235,16 @@ def create_app(
             model=selected.model if result.model is None else result.model,
             usage=result.usage,
         )
+
+    @app.post("/v1/chat/completions")
+    async def chat(request: Request) -> dict[str, Any]:
+        return await complete_chat(request, client_model=selected.model)
+
+    @app.post("/openai/deployments/{deployment}/chat/completions")
+    async def azure_chat(request: Request, deployment: str) -> dict[str, Any]:
+        if selected.azure_deployment is None or deployment != selected.azure_deployment:
+            raise GatewayError(404, "unknown_deployment", "설정된 Azure deployment가 아닙니다.")
+        return await complete_chat(request, client_model=deployment)
 
     @app.post("/v1/embeddings")
     @app.post("/v1/responses")

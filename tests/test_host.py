@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from openai import AsyncAzureOpenAI, AsyncOpenAI
 
 from llm_gateway.app import GatewaySettings, create_app
 from llm_gateway.protocol import GatewayError, prepare_chat
@@ -33,6 +34,14 @@ def _backend() -> AsyncMock:
     )
 
 
+def test_example_gateway_key_must_be_replaced() -> None:
+    with pytest.raises(ValueError):
+        GatewaySettings(
+            model=_MODEL, effort="ultra",
+            api_key="replace-with-a-random-key-at-least-24-chars",
+        )
+
+
 async def test_local_authenticated_chat_and_actual_model_metadata() -> None:
     backend = _backend()
     app = create_app(_settings(), backend=backend)
@@ -50,9 +59,60 @@ async def test_local_authenticated_chat_and_actual_model_metadata() -> None:
         ready = (await client.get("/health/ready")).json()
         assert ready["effort"] == "ultra"
         assert ready["model_priority"] == [_MODEL]
+        assert ready["azure_deployment"] is None
         assert ready["embeddings"] is False
         assert (await client.get("/v1/models")).json()["data"][0]["id"] == _MODEL
     backend.assert_awaited_once()
+
+
+async def test_openai_and_azure_openai_sdks_use_the_same_local_backend() -> None:
+    backend = _backend()
+    app = create_app(_settings(azure_deployment="local-codex-mock"), backend=backend)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+        openai = AsyncOpenAI(
+            api_key=_KEY, base_url="http://127.0.0.1/v1", http_client=client,
+            max_retries=0,
+        )
+        azure = AsyncAzureOpenAI(
+            api_key=_KEY, azure_endpoint="http://127.0.0.1",
+            azure_deployment="local-codex-mock", api_version="2024-10-21",
+            http_client=client, max_retries=0,
+        )
+        regular = await openai.chat.completions.create(
+            model=_MODEL, messages=[{"role": "user", "content": "hello"}],
+        )
+        deployed = await azure.chat.completions.create(
+            model="local-codex-mock", messages=[{"role": "user", "content": "hello"}],
+        )
+    assert regular.choices[0].message.content == "안녕하세요"
+    assert deployed.choices[0].message.content == "안녕하세요"
+    assert regular.model == deployed.model == _MODEL
+    assert backend.await_count == 2
+
+
+async def test_azure_deployment_and_key_must_match_configuration() -> None:
+    backend = _backend()
+    app = create_app(_settings(azure_deployment="local-codex-mock"), backend=backend)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1",
+    ) as client:
+        path = "/openai/deployments/local-codex-mock/chat/completions"
+        assert (await client.post(path, json={**_BODY, "model": "local-codex-mock"},
+                                  headers={"api-key": "wrong"})).status_code == 401
+        assert (await client.post(path.replace("local-codex-mock", "other"),
+                                  json={**_BODY, "model": "other"},
+                                  headers={"api-key": _KEY})).status_code == 404
+        assert (await client.post(path, json=_BODY,
+                                  headers={"api-key": _KEY})).status_code == 400
+        assert (await client.post("/v1/chat/completions", json=_BODY,
+                                  headers={"api-key": _KEY})).status_code == 401
+    backend.assert_not_awaited()
+
+
+@pytest.mark.parametrize("deployment", ["", "../other", "has space", "한글"])
+def test_invalid_azure_deployment_configuration_is_rejected(deployment: str) -> None:
+    with pytest.raises(ValueError):
+        _settings(azure_deployment=deployment)
 
 
 async def test_failure_log_contains_only_safe_code_and_request_id(caplog) -> None:

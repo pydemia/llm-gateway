@@ -43,7 +43,8 @@ set +a
 | `LOCAL_CODEX_GATEWAY_MODEL` | 요청에 노출할 우선 모델 ID |
 | `LOCAL_CODEX_GATEWAY_FALLBACK_MODELS` | 후속 모델의 JSON 문자열 배열, 기본 `[]` |
 | `LOCAL_CODEX_GATEWAY_EFFORT` | CLI 실행에 고정할 effort |
-| `LOCAL_CODEX_GATEWAY_API_KEY` | HTTP Bearer 인증용 Gateway 전용 키 |
+| `LOCAL_CODEX_GATEWAY_AZURE_DEPLOYMENT` | Azure OpenAI 호환 경로에서 사용할 배포 이름. 설정하지 않으면 해당 경로를 사용할 수 없음 |
+| `LOCAL_CODEX_GATEWAY_API_KEY` | HTTP Bearer 또는 Azure `api-key` 인증에 쓰는 Gateway 전용 키 |
 | `LOCAL_CODEX_GATEWAY_BINARY` | Codex CLI 실행 파일, 기본 `codex` |
 | `LOCAL_CODEX_GATEWAY_TIMEOUT` | 요청 제한 시간(초), 기본 120, 최대 900 |
 
@@ -63,9 +64,41 @@ Content-Type: application/json
 {"model":"gpt-5.6-terra","messages":[{"role":"user","content":"안녕하세요"}]}
 ```
 
-클라이언트의 OpenAI-compatible base URL은
-`http://127.0.0.1:18080/v1`입니다. 클라이언트가 보내는 `model`과
-`reasoning_effort`는 해당 Gateway의 설정과 일치해야 합니다.
+OpenAI SDK의 `base_url`은 `http://127.0.0.1:18080/v1`입니다. 이 경로는
+Bearer 키를 사용하며 요청의 `model`은 `LOCAL_CODEX_GATEWAY_MODEL`과
+일치해야 합니다.
+
+Azure OpenAI SDK는 `azure_endpoint=http://127.0.0.1:18080`과
+`azure_deployment=LOCAL_CODEX_GATEWAY_AZURE_DEPLOYMENT`로 연결합니다.
+이 경로는 SDK의 `api-key` 헤더 또는 Bearer 키를 받습니다. 요청의 `model`은
+배포 이름과 일치해야 하며 Gateway는 이를 설정된 Codex 모델로 매핑합니다.
+`api-version` 쿼리는 SDK 연결을 위해 받지만 버전별 Azure 동작은 구현하지
+않습니다. 두 경로 모두 응답의 `model`에 실제 호출한 Codex 모델을 기록합니다.
+
+```python
+import os
+from openai import AzureOpenAI, OpenAI
+
+gateway_key = os.environ["LOCAL_CODEX_GATEWAY_API_KEY"]
+openai_client = OpenAI(api_key=gateway_key, base_url="http://127.0.0.1:18080/v1")
+azure_client = AzureOpenAI(
+    api_key=gateway_key,
+    azure_endpoint="http://127.0.0.1:18080",
+    azure_deployment=os.environ["LOCAL_CODEX_GATEWAY_AZURE_DEPLOYMENT"],
+    api_version="2024-10-21",
+)
+
+openai_client.chat.completions.create(
+    model=os.environ["LOCAL_CODEX_GATEWAY_MODEL"],
+    messages=[{"role": "user", "content": "안녕하세요"}],
+)
+azure_client.chat.completions.create(
+    model=os.environ["LOCAL_CODEX_GATEWAY_AZURE_DEPLOYMENT"],
+    messages=[{"role": "user", "content": "안녕하세요"}],
+)
+```
+
+`reasoning_effort`를 요청에 넣는 경우에도 Gateway 설정과 일치해야 합니다.
 
 ## 제공 범위
 
@@ -102,6 +135,6 @@ timeout 시 CLI process group을 종료합니다. process group 정리는 POSIX
 .venv/bin/python -m build
 ```
 
-테스트는 실제 모델 없이 HTTP 인증, Chat Completions 변환, LangChain
-호환, CLI subprocess 종료를 확인합니다. 실제 Codex 모델 호출은 별도로
-수행해야 합니다.
+테스트는 실제 모델 없이 OpenAI/Azure OpenAI SDK 요청, HTTP 인증,
+Chat Completions 변환, LangChain 호환, CLI subprocess 종료를 확인합니다.
+실제 Codex 모델 호출은 별도로 수행해야 합니다.
