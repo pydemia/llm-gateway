@@ -3,7 +3,7 @@ requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"
 
 [project]
-name = "lm-gateway"
+name = "llm-gateway"
 version = "0.1.0"
 description = "Local OpenAI-compatible Chat Completions gateway backed by Codex CLI"
 readme = "README.md"
@@ -31,10 +31,10 @@ dev = [
 ]
 
 [project.scripts]
-lm-gateway = "lm_gateway.__main__:main"
+llm-gateway = "llm_gateway.__main__:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/lm_gateway"]
+packages = ["src/llm_gateway"]
 
 [tool.hatch.build.targets.sdist]
 exclude = ["/.env*", "/.venv", "/dist", "**/.DS_Store"]
@@ -54,4 +54,4 @@ select = ["E", "F", "I", "UP", "B", "ASYNC"]
 [tool.mypy]
 python_version = "3.11"
 strict = true
-packages = ["lm_gateway"]
+packages = ["llm_gateway"]

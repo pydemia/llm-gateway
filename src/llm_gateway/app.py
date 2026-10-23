@@ -18,13 +18,13 @@ from uuid import uuid4
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
-from lm_gateway.protocol import (
+from llm_gateway.protocol import (
     GatewayError,
     PreparedChat,
     completion,
     prepare_chat,
 )
-from lm_gateway.runner import CodexResult, CodexRunner
+from llm_gateway.runner import CodexResult, CodexRunner
 
 _MAX_REQUEST_BYTES = 2 * 1024 * 1024
 Backend = Callable[[PreparedChat], Awaitable[CodexResult]]

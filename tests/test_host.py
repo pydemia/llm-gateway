@@ -11,9 +11,9 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 
-from lm_gateway.app import GatewaySettings, create_app
-from lm_gateway.protocol import GatewayError, prepare_chat
-from lm_gateway.runner import CodexResult, CodexRunner, _result, _stop_process
+from llm_gateway.app import GatewaySettings, create_app
+from llm_gateway.protocol import GatewayError, prepare_chat
+from llm_gateway.runner import CodexResult, CodexRunner, _result, _stop_process
 
 _KEY = "local-test-only-credential-123456789"
 _MODEL = "test-codex-model"
@@ -191,7 +191,7 @@ async def test_subprocess_is_reaped_on_timeout_or_cancellation(
     processes: list[asyncio.subprocess.Process] = []
     spawn = asyncio.create_subprocess_exec
     reading = asyncio.Event()
-    from lm_gateway import runner as module
+    from llm_gateway import runner as module
 
     read = module._read_output
 
@@ -258,7 +258,7 @@ async def test_repeated_cancellation_cannot_interrupt_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from lm_gateway import runner as module
+    from llm_gateway import runner as module
 
     binary = tmp_path / "fake-codex"
     binary.write_text("#!/usr/bin/env python3\nimport time\ntime.sleep(120)\n")

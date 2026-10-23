@@ -15,7 +15,7 @@ from langchain_core.tools import tool as langchain_tool
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel
 
-from lm_gateway.protocol import (
+from llm_gateway.protocol import (
     GatewayError,
     completion,
     prepare_chat,

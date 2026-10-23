@@ -592,7 +592,7 @@ wheels = [
 ]
 
 [[package]]
-name = "lm-gateway"
+name = "llm-gateway"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [

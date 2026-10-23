@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from lm_gateway.protocol import GatewayError, PreparedChat
+from llm_gateway.protocol import GatewayError, PreparedChat
 
 _MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 _CHILD_ENVIRONMENT = (

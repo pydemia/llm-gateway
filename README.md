@@ -1,4 +1,4 @@
-# lm-gateway
+# llm-gateway
 
 로그인된 Codex CLI를 로컬 OpenAI-compatible Chat Completions 서버로 연결하는
 독립 Python 패키지입니다. `semantic-query` 없이 설치·실행할 수 있습니다.
@@ -22,7 +22,7 @@ Codex CLI 로그인은 해당 CLI에서 미리 완료해야 합니다. 환경파
 포함하지 않습니다. `uv`가 있다면 아래처럼 실행할 수 있습니다.
 
 ```bash
-uv run --no-sync --env-file .env.local lm-gateway --port 18080
+uv run --no-sync --env-file .env.local llm-gateway --port 18080
 ```
 
 일반 가상환경에서는 환경변수를 설정한 뒤 실행합니다.
@@ -31,10 +31,10 @@ uv run --no-sync --env-file .env.local lm-gateway --port 18080
 set -a
 . ./.env.local
 set +a
-.venv/bin/lm-gateway --port 18080
+.venv/bin/llm-gateway --port 18080
 ```
 
-`python -m lm_gateway --port 18080`도 같습니다. 기본 포트는 18080이며,
+`python -m llm_gateway --port 18080`도 같습니다. 기본 포트는 18080이며,
 서버는 항상 `127.0.0.1`에 bind합니다. 다른 프로세스가 접근할 때는 같은
 호스트의 loopback 주소와 Gateway Bearer 키를 사용합니다.
 
@@ -98,7 +98,7 @@ timeout 시 CLI process group을 종료합니다. process group 정리는 POSIX
 .venv/bin/python -m pip install -e '.[dev]'
 .venv/bin/python -m pytest -q
 .venv/bin/python -m ruff check src tests
-.venv/bin/python -m mypy src/lm_gateway
+.venv/bin/python -m mypy src/llm_gateway
 .venv/bin/python -m build
 ```
 

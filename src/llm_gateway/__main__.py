@@ -14,7 +14,7 @@ def main() -> None:
     if not 1 <= args.port <= 65535:
         parser.error("port는 1~65535 범위여야 합니다.")
     uvicorn.run(
-        "lm_gateway.app:create_app",
+        "llm_gateway.app:create_app",
         factory=True,
         host="127.0.0.1",
         port=args.port,
