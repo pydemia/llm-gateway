@@ -1,0 +1,107 @@
+# lm-gateway
+
+로그인된 Codex CLI를 로컬 OpenAI-compatible Chat Completions 서버로 연결하는
+독립 Python 패키지입니다. `semantic-query` 없이 설치·실행할 수 있습니다.
+Codex CLI와 로그인 상태는 실행 호스트가 제공해야 합니다.
+
+## 설치와 실행
+
+Python 3.11~3.13과 Codex CLI가 필요합니다. Gateway 전용 가상환경을
+만든 뒤 설치합니다.
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e .
+cp .env.example .env.local
+chmod 600 .env.local
+```
+
+`.env.local`의 `LOCAL_CODEX_GATEWAY_API_KEY`를 무작위로 생성한 24자 이상
+ASCII 키로 바꾸고, 사용할 모델·effort·Codex CLI 경로를 설정합니다.
+Codex CLI 로그인은 해당 CLI에서 미리 완료해야 합니다. 환경파일은 Git에
+포함하지 않습니다. `uv`가 있다면 아래처럼 실행할 수 있습니다.
+
+```bash
+uv run --no-sync --env-file .env.local lm-gateway --port 18080
+```
+
+일반 가상환경에서는 환경변수를 설정한 뒤 실행합니다.
+
+```bash
+set -a
+. ./.env.local
+set +a
+.venv/bin/lm-gateway --port 18080
+```
+
+`python -m lm_gateway --port 18080`도 같습니다. 기본 포트는 18080이며,
+서버는 항상 `127.0.0.1`에 bind합니다. 다른 프로세스가 접근할 때는 같은
+호스트의 loopback 주소와 Gateway Bearer 키를 사용합니다.
+
+| 환경변수 | 의미 |
+|---|---|
+| `LOCAL_CODEX_GATEWAY_MODEL` | 요청에 노출할 우선 모델 ID |
+| `LOCAL_CODEX_GATEWAY_FALLBACK_MODELS` | 후속 모델의 JSON 문자열 배열, 기본 `[]` |
+| `LOCAL_CODEX_GATEWAY_EFFORT` | CLI 실행에 고정할 effort |
+| `LOCAL_CODEX_GATEWAY_API_KEY` | HTTP Bearer 인증용 Gateway 전용 키 |
+| `LOCAL_CODEX_GATEWAY_BINARY` | Codex CLI 실행 파일, 기본 `codex` |
+| `LOCAL_CODEX_GATEWAY_TIMEOUT` | 요청 제한 시간(초), 기본 120, 최대 900 |
+
+예시 환경파일은 Terra medium → Sol medium → Luna medium 순서입니다.
+모델 사용 불가나 사용량 제한이 명시된 경우에만 다음 모델을 시도합니다.
+응답의 `model`에는 실제 사용 모델을 기록합니다. 서로 다른 모델·effort를
+고정해서 비교하려면 포트별로 Gateway를 실행하고 fallback을 비웁니다.
+
+설정 확인은 인증된 `GET /health/ready` 또는 `GET /v1/models`를 사용합니다.
+모델 호출은 아래 요청 형식입니다.
+
+```http
+POST /v1/chat/completions
+Authorization: Bearer <Gateway 전용 키>
+Content-Type: application/json
+
+{"model":"gpt-5.6-terra","messages":[{"role":"user","content":"안녕하세요"}]}
+```
+
+클라이언트의 OpenAI-compatible base URL은
+`http://127.0.0.1:18080/v1`입니다. 클라이언트가 보내는 `model`과
+`reasoning_effort`는 해당 Gateway의 설정과 일치해야 합니다.
+
+## 제공 범위
+
+- 비스트리밍 Chat Completions의 텍스트·JSON·function tool calls를
+  처리합니다. 실제 도구 실행은 호출 애플리케이션이 담당합니다.
+- `response_format.type=json_schema`의 strict JSON Schema를 Codex CLI의
+  `--output-schema`로 전달합니다. 선택 후보의 `enum`도 전달합니다.
+- function parameters는 검증된 JSON object로 생성하고 HTTP 응답의
+  `function.arguments`에서 JSON 문자열로 직렬화합니다.
+- 외부 JSON Schema 참조와 strict function의 `$id`·anchor·dynamic 참조는
+  지원하지 않습니다. strict JSON 응답과 도구 호출의 동시 사용도 거절합니다.
+- streaming·Responses·embeddings API는 제공하지 않습니다. 지원하지
+  않는 POST endpoint는 501을 반환합니다.
+
+요청마다 임시 작업 디렉터리에서 `codex exec --ephemeral`을 실행합니다.
+사용자 Codex 설정과 프로젝트 문서를 로드하지 않고 shell·웹·앱·하위
+agent 등의 도구를 비활성화합니다. CLI에는 `read-only` sandbox를
+지정합니다. Gateway 키와 DB 관련 환경변수는 자식 프로세스에 전달하지
+않으며, 요청 본문과 모델 응답을 별도 로그에 남기지 않습니다. 요청 취소와
+timeout 시 CLI process group을 종료합니다. process group 정리는 POSIX
+환경을 전제로 합니다.
+
+브라우저의 직접 호출은 거절합니다. 로컬 호스트가 아닌 연결도 거절하며
+모든 endpoint에 Bearer 인증을 요구합니다. 이 패키지는 로컬 시험용이며
+외부 네트워크에 노출하는 배포 설정은 제공하지 않습니다.
+
+## 개발과 검증
+
+```bash
+.venv/bin/python -m pip install -e '.[dev]'
+.venv/bin/python -m pytest -q
+.venv/bin/python -m ruff check src tests
+.venv/bin/python -m mypy src/lm_gateway
+.venv/bin/python -m build
+```
+
+테스트는 실제 모델 없이 HTTP 인증, Chat Completions 변환, LangChain
+호환, CLI subprocess 종료를 확인합니다. 실제 Codex 모델 호출은 별도로
+수행해야 합니다.

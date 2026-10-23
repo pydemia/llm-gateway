@@ -1,0 +1,228 @@
+"""로컬 전용 인증과 Chat Completions HTTP 연결."""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import logging
+import math
+import os
+import secrets
+import shutil
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+from uuid import uuid4
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response
+
+from lm_gateway.protocol import (
+    GatewayError,
+    PreparedChat,
+    completion,
+    prepare_chat,
+)
+from lm_gateway.runner import CodexResult, CodexRunner
+
+_MAX_REQUEST_BYTES = 2 * 1024 * 1024
+Backend = Callable[[PreparedChat], Awaitable[CodexResult]]
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class GatewaySettings:
+    model: str
+    effort: str
+    api_key: str = field(repr=False)
+    binary: str = "codex"
+    timeout_seconds: float = 120
+    fallback_models: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.model.strip() or self.effort not in {
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+        }:
+            raise ValueError("Gateway의 model과 effort를 명시해야 합니다.")
+        if len(self.api_key) < 24 or not self.api_key.isascii():
+            raise ValueError("Gateway 전용 ASCII API key가 24자 이상이어야 합니다.")
+        if not math.isfinite(self.timeout_seconds) or not 0 < self.timeout_seconds <= 900:
+            raise ValueError("Gateway timeout은 0초 초과 900초 이하여야 합니다.")
+        if (
+            not isinstance(self.fallback_models, tuple)
+            or any(not isinstance(model, str) or not model.strip()
+                   for model in self.fallback_models)
+            or len({self.model, *self.fallback_models}) != len(self.fallback_models) + 1
+        ):
+            raise ValueError("Gateway fallback 모델은 중복 없는 모델 이름이어야 합니다.")
+
+    @classmethod
+    def from_environment(cls) -> GatewaySettings:
+        try:
+            fallback_models = json.loads(
+                os.environ.get("LOCAL_CODEX_GATEWAY_FALLBACK_MODELS", "[]"),
+            )
+        except (ValueError, RecursionError):
+            raise ValueError("Gateway fallback 모델 설정은 JSON 배열이어야 합니다.") from None
+        if not isinstance(fallback_models, list):
+            raise ValueError("Gateway fallback 모델 설정은 JSON 배열이어야 합니다.")
+        return cls(
+            model=os.environ.get("LOCAL_CODEX_GATEWAY_MODEL", ""),
+            effort=os.environ.get("LOCAL_CODEX_GATEWAY_EFFORT", ""),
+            api_key=os.environ.get("LOCAL_CODEX_GATEWAY_API_KEY", ""),
+            binary=os.environ.get("LOCAL_CODEX_GATEWAY_BINARY", "codex"),
+            timeout_seconds=float(os.environ.get("LOCAL_CODEX_GATEWAY_TIMEOUT", "120")),
+            fallback_models=tuple(fallback_models),
+        )
+
+
+def _error(error: GatewayError, request_id: str) -> JSONResponse:
+    if error.status_code >= 500:
+        logger.warning(
+            "Local Codex Gateway failed: request_id=%s status=%s code=%s",
+            request_id, error.status_code, error.code,
+        )
+    return JSONResponse(
+        status_code=error.status_code,
+        content={
+            "error": {
+                "type": "local_codex_gateway_error",
+                "code": error.code,
+                "message": error.message,
+            },
+            "request_id": request_id,
+        },
+        headers={"X-Request-ID": request_id, "Cache-Control": "no-store"},
+    )
+
+
+async def _watch_disconnect(request: Request) -> None:
+    while True:
+        message = await request.receive()
+        if message["type"] == "http.disconnect":
+            return
+
+
+def create_app(
+    settings: GatewaySettings | None = None,
+    *,
+    backend: Backend | None = None,
+) -> FastAPI:
+    selected = settings or GatewaySettings.from_environment()
+    if backend is None:
+        if shutil.which(selected.binary) is None:
+            raise ValueError("LOCAL_CODEX_GATEWAY_BINARY를 확인해 주세요.")
+        backend = CodexRunner(
+            binary=selected.binary,
+            model=selected.model,
+            effort=selected.effort,
+            timeout_seconds=selected.timeout_seconds,
+            fallback_models=selected.fallback_models,
+        )
+    run = backend
+    app = FastAPI(title="Local Codex test gateway", docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.middleware("http")
+    async def local_authentication(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        request_id = "local_" + uuid4().hex
+        try:
+            try:
+                local = (
+                    request.client is not None
+                    and ipaddress.ip_address(
+                        request.client.host,
+                    ).is_loopback
+                )
+            except ValueError:
+                local = False
+            if not local:
+                raise GatewayError(403, "loopback_only", "로컬 연결만 허용합니다.")
+            if request.headers.get("origin") is not None:
+                raise GatewayError(403, "server_only", "브라우저 직접 호출은 허용하지 않습니다.")
+            supplied = request.headers.get("authorization", "")
+            if not secrets.compare_digest(
+                supplied.encode("utf-8"),
+                ("Bearer " + selected.api_key).encode("ascii"),
+            ):
+                raise GatewayError(401, "unauthorized", "Gateway 인증이 필요합니다.")
+            response = await call_next(request)
+            response.headers["Cache-Control"] = "no-store"
+            return response
+        except GatewayError as error:
+            return _error(error, request_id)
+
+    @app.exception_handler(GatewayError)
+    async def gateway_error(request: Request, error: GatewayError) -> Response:
+        return _error(error, "local_" + uuid4().hex)
+
+    @app.get("/health/ready")
+    async def readiness() -> dict[str, Any]:
+        return {
+            "status": "ready",
+            "model": selected.model,
+            "effort": selected.effort,
+            "model_priority": [selected.model, *selected.fallback_models],
+            "scope": "local-test-only",
+            "embeddings": False,
+        }
+
+    @app.get("/v1/models")
+    async def models() -> dict[str, Any]:
+        return {
+            "object": "list",
+            "data": [{"id": selected.model, "object": "model", "owned_by": "local-codex-test"}],
+        }
+
+    @app.post("/v1/chat/completions")
+    async def chat(request: Request) -> dict[str, Any]:
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > _MAX_REQUEST_BYTES:
+                raise GatewayError(413, "request_too_large", "Gateway 요청 상한을 초과했습니다.")
+        try:
+            payload = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            raise GatewayError(400, "invalid_json", "JSON 요청이 필요합니다.") from None
+        if not isinstance(payload, dict):
+            raise GatewayError(400, "invalid_request", "JSON object 요청이 필요합니다.")
+        prepared = prepare_chat(payload, model=selected.model, effort=selected.effort)
+        task = asyncio.ensure_future(run(prepared))
+        disconnected = asyncio.create_task(_watch_disconnect(request))
+        try:
+            async with asyncio.timeout(selected.timeout_seconds):
+                await asyncio.wait((task, disconnected), return_when=asyncio.FIRST_COMPLETED)
+                if not task.done():
+                    raise GatewayError(499, "client_disconnected", "호출 연결이 종료됐습니다.")
+                result = await task
+        except TimeoutError:
+            raise GatewayError(
+                504, "codex_timeout", "Codex 모델 응답 시간이 초과됐습니다."
+            ) from None
+        finally:
+            task.cancel()
+            disconnected.cancel()
+            await asyncio.gather(task, disconnected, return_exceptions=True)
+        return completion(
+            prepared, result.text,
+            model=selected.model if result.model is None else result.model,
+            usage=result.usage,
+        )
+
+    @app.post("/v1/embeddings")
+    @app.post("/v1/responses")
+    async def unsupported() -> None:
+        raise GatewayError(
+            501, "unsupported_endpoint", "이 임시 Gateway는 Chat Completions만 지원합니다."
+        )
+
+    return app
