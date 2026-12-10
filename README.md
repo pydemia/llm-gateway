@@ -1,10 +1,35 @@
 # llm-gateway
 
-로그인된 Codex CLI를 로컬 OpenAI-compatible Chat Completions 서버로 연결하는
-독립 Python 패키지입니다. `semantic-query` 없이 설치·실행할 수 있습니다.
-Codex CLI와 로그인 상태는 실행 호스트가 제공해야 합니다.
+OpenAI 호환 API를 제공하는 Python 패키지입니다. 기본 모드는 로그인된 Codex CLI의 Chat Completions를 제공하며, `--embeddings-only` 모드는 다국어 E5 모델을 실행합니다.
 
-## 설치와 실행
+## 팀 임베딩 API
+
+팀 키를 `PYDEMIA_EMBEDDINGS_API_KEY` 환경변수에 설정합니다. API의 기본 URL은 `https://llm-gateway.pydemia.ai/v1`, 모델 ID는 `multilingual-e5-small`입니다. `GET /v1/models`와 `POST /v1/embeddings`는 같은 Bearer 키를 사용합니다.
+
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="https://llm-gateway.pydemia.ai/v1",
+    api_key=os.environ["PYDEMIA_EMBEDDINGS_API_KEY"],
+)
+result = client.embeddings.create(
+    model="multilingual-e5-small",
+    input=["query: 한국어 검색", "passage: 한국어 문서를 임베딩해 검색합니다."],
+)
+print(len(result.data[0].embedding))  # 384
+```
+
+질문에는 `query: `, 문서에는 `passage: `를 붙입니다. 접두어를 생략하면 기본값은 문서입니다. 배치 전체를 질문으로 처리하려면 접두어 없이 `extra_body={"input_type": "query"}`를 전달할 수 있습니다. 명시적인 접두어가 우선합니다. 문자열 한 개 또는 최대 32개의 문자열을 입력할 수 있고, 각 입력은 최대 512토큰으로 자릅니다. 응답은 입력 순서대로 L2 정규화된 384차원 벡터를 반환합니다.
+
+### 임베딩 모드 배포
+
+Python 3.11~3.13 환경에서 `uv sync --locked --extra embeddings`로 설치합니다. `LLM_GATEWAY_EMBEDDINGS_API_KEY_FILE`에 소유자만 읽을 수 있는 임베딩 전용 키 파일의 경로를 설정하고 `uv run --no-sync llm-gateway --embeddings-only --port 14377`로 시작합니다. 최초 기동 시 고정된 ONNX FP16 가중치와 토크나이저를 내려받습니다. [모델 리비전](https://huggingface.co/Xenova/multilingual-e5-small/tree/761b726dd34fb83930e26aab4e9ac3899aa1fa78)
+
+Linux 서버에서는 `GATEWAY_MODEL_DIR`과 `GATEWAY_TEAM_KEY_FILE`을 절대경로로 설정한 뒤 `docker compose -f deploy/embeddings/compose.yaml up -d --build`로 운영할 수 있습니다. HTTPS 프록시를 같은 서버의 `127.0.0.1:14377`에 연결합니다. 키를 교체한 뒤 컨테이너를 다시 생성하면 새 키가 적용됩니다.
+
+## Codex 모드 설치와 실행
 
 Python 3.11~3.13과 Codex CLI가 필요합니다. Gateway 전용 가상환경을
 만든 뒤 설치합니다.
@@ -100,7 +125,7 @@ azure_client.chat.completions.create(
 
 `reasoning_effort`를 요청에 넣는 경우에도 Gateway 설정과 일치해야 합니다.
 
-## 제공 범위
+## Codex 모드 제공 범위
 
 - 비스트리밍 Chat Completions의 텍스트·JSON·function tool calls를
   처리합니다. 실제 도구 실행은 호출 애플리케이션이 담당합니다.
@@ -122,8 +147,7 @@ timeout 시 CLI process group을 종료합니다. process group 정리는 POSIX
 환경을 전제로 합니다.
 
 브라우저의 직접 호출은 거절합니다. 로컬 호스트가 아닌 연결도 거절하며
-모든 endpoint에 Bearer 인증을 요구합니다. 이 패키지는 로컬 시험용이며
-외부 네트워크에 노출하는 배포 설정은 제공하지 않습니다.
+모든 endpoint에 인증을 요구합니다. Codex 모드는 로컬 시험용입니다.
 
 ## 개발과 검증
 
