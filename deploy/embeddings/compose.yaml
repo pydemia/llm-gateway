@@ -19,3 +19,18 @@ services:
     volumes:
       - "${GATEWAY_MODEL_DIR:?set an absolute model cache directory}:/models"
       - "${GATEWAY_TEAM_KEY_FILE:?set an absolute team key path}:/run/secrets/team-key:ro"
+  public-api:
+    profiles: [public]
+    image: nginx:1.28-alpine
+    entrypoint: ["nginx", "-g", "daemon off;"]
+    restart: unless-stopped
+    network_mode: host
+    read_only: true
+    user: "${GATEWAY_UID:-1000}:${GATEWAY_GID:-1000}"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp
+    volumes:
+      - ./gateway.nginx.conf:/etc/nginx/nginx.conf:ro
