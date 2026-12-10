@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "llm-gateway"
 version = "0.1.0"
-description = "Local OpenAI and Azure OpenAI Chat Completions gateway backed by Codex CLI"
+description = "OpenAI-compatible Codex Responses, Chat Completions, and multilingual E5 embeddings"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
 dependencies = [
@@ -60,6 +60,5 @@ line-length = 100
 select = ["E", "F", "I", "UP", "B", "ASYNC"]
 
 [tool.mypy]
-python_version = "3.11"
 strict = true
 packages = ["llm_gateway"]

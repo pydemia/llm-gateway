@@ -19,6 +19,7 @@ from llm_gateway.runner import CodexResult, CodexRunner, _result, _stop_process
 _KEY = "local-test-only-credential-123456789"
 _MODEL = "test-codex-model"
 _BODY = {"model": _MODEL, "messages": [{"role": "user", "content": "hello"}]}
+posix_only = pytest.mark.skipif(os.name == "nt", reason="requires POSIX subprocess semantics")
 
 
 def _settings(**kwargs: object) -> GatewaySettings:
@@ -171,22 +172,22 @@ async def test_remote_and_browser_requests_are_rejected(peer: str, origin: str |
     backend.assert_not_awaited()
 
 
-@pytest.mark.parametrize("path", ["/v1/embeddings", "/v1/responses"])
-async def test_other_endpoints_are_explicitly_unsupported(path: str) -> None:
+async def test_codex_gateway_rejects_embeddings() -> None:
     backend = _backend()
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=create_app(_settings(), backend=backend)),
         base_url="http://127.0.0.1",
         headers={"Authorization": "Bearer " + _KEY},
     ) as client:
-        response = await client.post(path, json={})
+        response = await client.post("/v1/embeddings", json={})
         assert response.status_code == 501
         assert response.json()["error"]["code"] == "unsupported_endpoint"
     backend.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
-    "body,status", [(b"not json", 400), (b"[]", 400), (b"x" * (2 * 1024 * 1024 + 1), 413)]
+    "body,status", [(b"not json", 400), (b"[]", 400), (b"x" * (2 * 1024 * 1024 + 1), 413)],
+    ids=["invalid-json", "not-object", "oversized"],
 )
 async def test_invalid_and_oversized_body_never_reaches_codex(body: bytes, status: int) -> None:
     backend = _backend()
@@ -240,6 +241,7 @@ def test_codex_failure_or_incomplete_output_is_not_success(event: dict[str, obje
 
 
 @pytest.mark.parametrize("cancel", [False, True])
+@posix_only
 async def test_subprocess_is_reaped_on_timeout_or_cancellation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -299,6 +301,7 @@ async def test_subprocess_is_reaped_on_timeout_or_cancellation(
     assert "features.computer_use=false" in args
 
 
+@posix_only
 async def test_exited_leader_does_not_skip_process_group_cleanup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -314,6 +317,7 @@ async def test_exited_leader_does_not_skip_process_group_cleanup(
     ]
 
 
+@posix_only
 async def test_repeated_cancellation_cannot_interrupt_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -586,6 +590,7 @@ def test_invalid_fallback_environment_is_rejected_without_echoing_input(
     assert "private" not in str(captured.value)
 
 
+@posix_only
 async def test_nonzero_cli_exit_is_classified_before_trying_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -655,6 +660,7 @@ async def test_tool_argument_validation_does_not_retry_a_successful_cli_call() -
     ('{"type":"thread.started","id":"synthetic"}', "incomplete_codex_output"),
     ("completed", "codex_failed"),
 ])
+@posix_only
 async def test_early_stdin_close_requires_explicit_cli_failure_for_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     early_output: str, error_code: str | None,

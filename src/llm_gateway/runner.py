@@ -6,22 +6,39 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import signal
+import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from llm_gateway._windows_process import LAUNCH_ERROR as _WINDOWS_LAUNCH_ERROR
 from llm_gateway.protocol import GatewayError, PreparedChat
 
 _MAX_OUTPUT_BYTES = 4 * 1024 * 1024
-_CHILD_ENVIRONMENT = (
+_CHILD_ENVIRONMENT: tuple[str, ...] = (
     "HOME",
     "PATH",
     "CODEX_HOME",
     "TMPDIR",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
+)
+_WINDOWS_CHILD_ENVIRONMENT = (
+    "APPDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "LOCALAPPDATA",
+    "PATHEXT",
+    "SYSTEMDRIVE",
+    "SYSTEMROOT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "WINDIR",
 )
 
 
@@ -135,7 +152,31 @@ async def _read_output(stream: asyncio.StreamReader) -> bytes:
     return bytes(result)
 
 
+def _windows_command(command: list[str]) -> list[str]:
+    binary = shutil.which(command[0])
+    if binary is None or Path(binary).suffix.lower() != ".exe":
+        raise FileNotFoundError("Windows requires a native Codex executable")
+    # A Windows venv executable may be a shim that launches another Python.
+    return [
+        sys._base_executable,  # type: ignore[attr-defined]
+        "-I",
+        "-S",
+        str(Path(__file__).with_name("_windows_process.py")),
+        os.path.abspath(binary),
+        *command[1:],
+    ]
+
+
 async def _stop_process(process: asyncio.subprocess.Process) -> None:
+    if sys.platform == "win32":
+        # Windows closes the supervisor's last job handle and terminates its tree.
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        await process.wait()
+        return
+
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -283,17 +324,25 @@ class CodexRunner:
             directory = Path(temporary)
             schema = directory / "output.json"
             schema.write_text(json.dumps(prepared.output_schema), encoding="utf-8")
+            command = self.command(directory, schema, model=model)
+            allowed_environment = _CHILD_ENVIRONMENT
+            options: dict[str, Any] = {"start_new_session": True}
+            if sys.platform == "win32":
+                allowed_environment += _WINDOWS_CHILD_ENVIRONMENT
+                options = {"creationflags": subprocess.CREATE_NO_WINDOW}
             environment = {
-                name: os.environ[name] for name in _CHILD_ENVIRONMENT if name in os.environ
+                name: os.environ[name] for name in allowed_environment if name in os.environ
             }
             try:
+                if sys.platform == "win32":
+                    command = await asyncio.to_thread(_windows_command, command)
                 process = await asyncio.create_subprocess_exec(
-                    *self.command(directory, schema, model=model),
+                    *command,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     env=environment,
-                    start_new_session=True,
+                    **options,
                 )
             except OSError:
                 raise GatewayError(
@@ -325,7 +374,16 @@ class CodexRunner:
             ]
             try:
                 await asyncio.gather(*tasks)
-                result = _result(output_task.result(), model=model)
+                output = output_task.result()
+                if (
+                    sys.platform == "win32"
+                    and not output
+                    and process.returncode == _WINDOWS_LAUNCH_ERROR
+                ):
+                    raise GatewayError(
+                        503, "codex_unavailable", "Codex 실행 파일을 시작하지 못했습니다."
+                    )
+                result = _result(output, model=model)
                 if prompt_failed:
                     raise GatewayError(
                         502, "codex_failed", "Codex 요청 전달이 중단됐습니다.",
