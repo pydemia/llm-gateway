@@ -1,4 +1,4 @@
-"""로컬 전용 인증과 Chat Completions HTTP 연결."""
+"""로컬 전용 인증과 OpenAI 호환 HTTP 연결."""
 
 from __future__ import annotations
 
@@ -11,13 +11,15 @@ import os
 import re
 import secrets
 import shutil
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from llm_gateway.protocol import (
     GatewayError,
@@ -25,11 +27,21 @@ from llm_gateway.protocol import (
     completion,
     prepare_chat,
 )
+from llm_gateway.responses import completed_response, prepare_response, response_events
 from llm_gateway.runner import CodexResult, CodexRunner
 
 _MAX_REQUEST_BYTES = 2 * 1024 * 1024
 Backend = Callable[[PreparedChat], Awaitable[CodexResult]]
 logger = logging.getLogger(__name__)
+
+
+def _validate_api_key(api_key: str) -> None:
+    if (
+        len(api_key) < 24
+        or not api_key.isascii()
+        or api_key == "replace-with-a-random-key-at-least-24-chars"
+    ):
+        raise ValueError("Gateway 전용 ASCII API key가 24자 이상이어야 합니다.")
 
 
 @dataclass(frozen=True)
@@ -52,12 +64,7 @@ class GatewaySettings:
             "ultra",
         }:
             raise ValueError("Gateway의 model과 effort를 명시해야 합니다.")
-        if (
-            len(self.api_key) < 24
-            or not self.api_key.isascii()
-            or self.api_key == "replace-with-a-random-key-at-least-24-chars"
-        ):
-            raise ValueError("Gateway 전용 ASCII API key가 24자 이상이어야 합니다.")
+        _validate_api_key(self.api_key)
         if not math.isfinite(self.timeout_seconds) or not 0 < self.timeout_seconds <= 900:
             raise ValueError("Gateway timeout은 0초 초과 900초 이하여야 합니다.")
         if (
@@ -120,24 +127,23 @@ async def _watch_disconnect(request: Request) -> None:
             return
 
 
-def create_app(
-    settings: GatewaySettings | None = None,
-    *,
-    backend: Backend | None = None,
-) -> FastAPI:
-    selected = settings or GatewaySettings.from_environment()
-    if backend is None:
-        if shutil.which(selected.binary) is None:
-            raise ValueError("LOCAL_CODEX_GATEWAY_BINARY를 확인해 주세요.")
-        backend = CodexRunner(
-            binary=selected.binary,
-            model=selected.model,
-            effort=selected.effort,
-            timeout_seconds=selected.timeout_seconds,
-            fallback_models=selected.fallback_models,
-        )
-    run = backend
-    app = FastAPI(title="Local Codex test gateway", docs_url=None, redoc_url=None, openapi_url=None)
+async def _request_object(request: Request) -> dict[str, Any]:
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > _MAX_REQUEST_BYTES:
+            raise GatewayError(413, "request_too_large", "Gateway 요청 상한을 초과했습니다.")
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise GatewayError(400, "invalid_json", "JSON 요청이 필요합니다.") from None
+    if not isinstance(payload, dict):
+        raise GatewayError(400, "invalid_request", "JSON object 요청이 필요합니다.")
+    return payload
+
+
+def _authenticated_app(title: str, api_key: str) -> FastAPI:
+    app = FastAPI(title=title, docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.middleware("http")
     async def local_authentication(
@@ -165,7 +171,7 @@ def create_app(
                 supplied = "Bearer " + request.headers.get("api-key", "")
             if not secrets.compare_digest(
                 supplied.encode("utf-8"),
-                ("Bearer " + selected.api_key).encode("ascii"),
+                ("Bearer " + api_key).encode("ascii"),
             ):
                 raise GatewayError(401, "unauthorized", "Gateway 인증이 필요합니다.")
             response = await call_next(request)
@@ -177,6 +183,42 @@ def create_app(
     @app.exception_handler(GatewayError)
     async def gateway_error(request: Request, error: GatewayError) -> Response:
         return _error(error, "local_" + uuid4().hex)
+
+    return app
+
+
+def create_embeddings_app() -> FastAPI:
+    """Serve the named embedding model with a dedicated gateway credential."""
+    key_path = os.environ.get("LLM_GATEWAY_EMBEDDINGS_API_KEY_FILE")
+    if not key_path:
+        raise ValueError("Set LLM_GATEWAY_EMBEDDINGS_API_KEY_FILE to the team key file.")
+    key = Path(key_path).read_text(encoding="ascii").strip()
+    _validate_api_key(key)
+    from llm_gateway.e5 import embedding_router
+
+    app = _authenticated_app("pydemia LLM Gateway – Embeddings", key)
+    app.include_router(embedding_router())
+    return app
+
+
+def create_app(
+    settings: GatewaySettings | None = None,
+    *,
+    backend: Backend | None = None,
+) -> FastAPI:
+    selected = settings or GatewaySettings.from_environment()
+    if backend is None:
+        if shutil.which(selected.binary) is None:
+            raise ValueError("LOCAL_CODEX_GATEWAY_BINARY를 확인해 주세요.")
+        backend = CodexRunner(
+            binary=selected.binary,
+            model=selected.model,
+            effort=selected.effort,
+            timeout_seconds=selected.timeout_seconds,
+            fallback_models=selected.fallback_models,
+        )
+    run = backend
+    app = _authenticated_app("Local Codex test gateway", selected.api_key)
 
     @app.get("/health/ready")
     async def readiness() -> dict[str, Any]:
@@ -197,23 +239,7 @@ def create_app(
             "data": [{"id": selected.model, "object": "model", "owned_by": "local-codex-test"}],
         }
 
-    async def complete_chat(request: Request, *, client_model: str) -> dict[str, Any]:
-        body = bytearray()
-        async for chunk in request.stream():
-            body.extend(chunk)
-            if len(body) > _MAX_REQUEST_BYTES:
-                raise GatewayError(413, "request_too_large", "Gateway 요청 상한을 초과했습니다.")
-        try:
-            payload = json.loads(body)
-        except (ValueError, UnicodeDecodeError):
-            raise GatewayError(400, "invalid_json", "JSON 요청이 필요합니다.") from None
-        if not isinstance(payload, dict):
-            raise GatewayError(400, "invalid_request", "JSON object 요청이 필요합니다.")
-        if payload.get("model") != client_model:
-            raise GatewayError(400, "invalid_request_error", "설정된 모델만 사용할 수 있습니다.")
-        prepared = prepare_chat(
-            {**payload, "model": selected.model}, model=selected.model, effort=selected.effort,
-        )
+    async def run_codex(request: Request, prepared: PreparedChat) -> CodexResult:
         task = asyncio.ensure_future(run(prepared))
         disconnected = asyncio.create_task(_watch_disconnect(request))
         try:
@@ -221,7 +247,7 @@ def create_app(
                 await asyncio.wait((task, disconnected), return_when=asyncio.FIRST_COMPLETED)
                 if not task.done():
                     raise GatewayError(499, "client_disconnected", "호출 연결이 종료됐습니다.")
-                result = await task
+                return await task
         except TimeoutError:
             raise GatewayError(
                 504, "codex_timeout", "Codex 모델 응답 시간이 초과됐습니다."
@@ -230,6 +256,15 @@ def create_app(
             task.cancel()
             disconnected.cancel()
             await asyncio.gather(task, disconnected, return_exceptions=True)
+
+    async def complete_chat(request: Request, *, client_model: str) -> dict[str, Any]:
+        payload = await _request_object(request)
+        if payload.get("model") != client_model:
+            raise GatewayError(400, "invalid_request_error", "설정된 모델만 사용할 수 있습니다.")
+        prepared = prepare_chat(
+            {**payload, "model": selected.model}, model=selected.model, effort=selected.effort,
+        )
+        result = await run_codex(request, prepared)
         return completion(
             prepared, result.text,
             model=selected.model if result.model is None else result.model,
@@ -246,11 +281,23 @@ def create_app(
             raise GatewayError(404, "unknown_deployment", "설정된 Azure deployment가 아닙니다.")
         return await complete_chat(request, client_model=deployment)
 
-    @app.post("/v1/embeddings")
     @app.post("/v1/responses")
+    async def responses(request: Request) -> Response:
+        payload = await _request_object(request)
+        prepared = prepare_response(payload, model=selected.model, effort=selected.effort)
+        created_at = int(time.time())
+        result = await run_codex(request, prepared)
+        response = completed_response(
+            payload, prepared, result, model=selected.model, created_at=created_at,
+        )
+        if payload.get("stream"):
+            return StreamingResponse(response_events(response), media_type="text/event-stream")
+        return JSONResponse(response)
+
+    @app.post("/v1/embeddings")
     async def unsupported() -> None:
         raise GatewayError(
-            501, "unsupported_endpoint", "이 임시 Gateway는 Chat Completions만 지원합니다."
+            501, "unsupported_endpoint", "임베딩은 별도의 임베딩 Gateway에서 제공합니다."
         )
 
     return app
