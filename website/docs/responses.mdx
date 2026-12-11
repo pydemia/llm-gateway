@@ -10,11 +10,11 @@ import TabItem from '@theme/TabItem';
 
 `POST /v1/responses`
 
-Responses 전용 키와 모델 ID `gpt-6.1-terra`를 사용합니다. 아래 `input`의 예시 공고를 요약할 공고 본문으로 바꾸세요.
+임베딩과 같은 API 키를 사용합니다. 모델 ID는 `gpt-6.1-terra`입니다. 아래 `input`의 예시 공고를 요약할 공고 본문으로 바꾸세요.
 
 ## 실행 예제
 
-[실행 준비](./intro.md#setup)를 마치고 Responses 키를 사용하세요. cURL과 Node.js는 `PYDEMIA_RESPONSES_API_KEY`를 읽습니다.
+[실행 준비](./intro.md#setup)에서 설정한 `PYDEMIA_LLM_GATEWAY_API_KEY`를 사용합니다.
 
 <Tabs groupId="language">
 <TabItem value="python" label="Python">
@@ -24,7 +24,7 @@ import os
 from getpass import getpass
 from openai import OpenAI
 
-key = os.getenv("PYDEMIA_RESPONSES_API_KEY") or getpass("Responses 키: ")
+key = os.getenv("PYDEMIA_LLM_GATEWAY_API_KEY") or getpass("API 키: ")
 client = OpenAI(base_url="https://llm-gateway.pydemia.ai/v1", api_key=key)
 response = client.responses.create(
     model="gpt-6.1-terra",
@@ -41,7 +41,7 @@ print(response.output_text)
 ```bash
 curl --silent --show-error --fail-with-body \
   'https://llm-gateway.pydemia.ai/v1/responses' \
-  -H "Authorization: Bearer ${PYDEMIA_RESPONSES_API_KEY:?Responses 키를 설정하세요}" \
+  -H "Authorization: Bearer ${PYDEMIA_LLM_GATEWAY_API_KEY:?API 키를 설정하세요}" \
   -H 'Content-Type: application/json' \
   --data-binary @- <<'JSON'
 {
@@ -61,8 +61,8 @@ JSON
 ```javascript
 import OpenAI from "openai";
 
-const apiKey = process.env.PYDEMIA_RESPONSES_API_KEY;
-if (!apiKey) throw new Error("PYDEMIA_RESPONSES_API_KEY를 설정하세요.");
+const apiKey = process.env.PYDEMIA_LLM_GATEWAY_API_KEY;
+if (!apiKey) throw new Error("PYDEMIA_LLM_GATEWAY_API_KEY를 설정하세요.");
 const client = new OpenAI({ apiKey, baseURL: "https://llm-gateway.pydemia.ai/v1" });
 const response = await client.responses.create({
   model: "gpt-6.1-terra",

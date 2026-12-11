@@ -7,12 +7,7 @@ description: API 요청에서 401, 403, 429 오류가 발생했을 때 확인할
 
 ## 401 인증 오류 {#unauthorized}
 
-호출한 경로와 키의 용도가 일치하는지 확인하세요.
-
-| 요청 | 환경변수 |
-| --- | --- |
-| [임베딩](./embeddings.mdx) | `PYDEMIA_EMBEDDINGS_API_KEY` |
-| [Codex 응답 생성](./responses.mdx) | `PYDEMIA_RESPONSES_API_KEY` |
+`PYDEMIA_LLM_GATEWAY_API_KEY`와 `Authorization: Bearer <API 키>` 헤더를 확인하세요. 키가 만료되거나 회수됐다면 운영자에게 새 키를 요청하세요.
 
 새 터미널을 열었다면 [키를 다시 설정](./intro.md#setup)하세요. 같은 키로 `GET /v1/models`를 호출해 모델 ID를 확인할 수 있습니다.
 

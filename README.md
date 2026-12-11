@@ -4,9 +4,15 @@ OpenAI 호환 API를 제공하는 Python 패키지입니다. 기본 모드에서
 
 Python, cURL, JavaScript와 TypeScript 호출 예제는 [LLM Gateway 사용 문서](https://llm-gateway.pydemia.ai/docs/)에서 볼 수 있습니다. 문서 소스는 `website/`에 있으며, 이 디렉터리에서 `npm ci`와 `npm run build`를 실행하면 정적 사이트가 생성됩니다.
 
+게이트웨이에서 발급한 API 키 하나로 모든 모델을 사용할 수 있습니다. 다음 명령으로 Bash에서 키를 한 번 설정하세요. `GET /v1/models`를 호출하면 `multilingual-e5-small`과 `gpt-6.1-terra`가 모두 반환됩니다.
+
+```bash
+read -rsp 'API 키: ' PYDEMIA_LLM_GATEWAY_API_KEY && export PYDEMIA_LLM_GATEWAY_API_KEY; echo
+```
+
 ## Codex Responses API
 
-`POST https://llm-gateway.pydemia.ai/v1/responses`는 Responses 전용 Bearer 키를 사용합니다. `GET /v1/models`는 전달한 키로 사용할 수 있는 모델을 반환합니다.
+`POST https://llm-gateway.pydemia.ai/v1/responses`에 모델 ID `gpt-6.1-terra`를 지정합니다.
 
 ```python
 import os
@@ -14,7 +20,7 @@ from openai import OpenAI
 
 client = OpenAI(
     base_url="https://llm-gateway.pydemia.ai/v1",
-    api_key=os.environ["PYDEMIA_RESPONSES_API_KEY"],
+    api_key=os.environ["PYDEMIA_LLM_GATEWAY_API_KEY"],
 )
 response = client.responses.create(
     model="gpt-6.1-terra",
@@ -28,7 +34,7 @@ print(response.output_text)
 
 ## 팀 임베딩 API
 
-팀 키를 `PYDEMIA_EMBEDDINGS_API_KEY` 환경변수에 설정합니다. API의 기본 URL은 `https://llm-gateway.pydemia.ai/v1`, 모델 ID는 `multilingual-e5-small`입니다. `GET /v1/models`와 `POST /v1/embeddings`는 같은 Bearer 키를 사용합니다.
+같은 키로 `POST /v1/embeddings`에 모델 ID `multilingual-e5-small`을 지정합니다.
 
 ```python
 import os
@@ -36,7 +42,7 @@ from openai import OpenAI
 
 client = OpenAI(
     base_url="https://llm-gateway.pydemia.ai/v1",
-    api_key=os.environ["PYDEMIA_EMBEDDINGS_API_KEY"],
+    api_key=os.environ["PYDEMIA_LLM_GATEWAY_API_KEY"],
 )
 result = client.embeddings.create(
     model="multilingual-e5-small",
@@ -49,11 +55,20 @@ print(len(result.data[0].embedding))  # 384
 
 ### 임베딩 모드 배포
 
-Python 3.11~3.13 환경에서 `uv sync --locked --extra embeddings`로 설치합니다. `LLM_GATEWAY_EMBEDDINGS_API_KEY_FILE`에 소유자만 읽을 수 있는 임베딩 전용 키 파일의 경로를 설정하고 `uv run --no-sync llm-gateway --embeddings-only --port 14377`로 시작합니다. 최초 기동 시 고정된 ONNX FP16 가중치와 토크나이저를 내려받습니다. [모델 리비전](https://huggingface.co/Xenova/multilingual-e5-small/tree/761b726dd34fb83930e26aab4e9ac3899aa1fa78)
+Python 3.11~3.13 환경에 `uv sync --locked --extra embeddings`로 설치합니다. 최초 기동 시 고정된 ONNX FP16 가중치와 토크나이저를 내려받습니다. [모델 리비전](https://huggingface.co/Xenova/multilingual-e5-small/tree/761b726dd34fb83930e26aab4e9ac3899aa1fa78)
 
-Linux 서버에서는 `GATEWAY_MODEL_DIR`과 `GATEWAY_TEAM_KEY_FILE`을 절대경로로 설정한 뒤 `docker compose -f deploy/embeddings/compose.yaml up -d --build`로 운영할 수 있습니다. HTTPS 프록시를 같은 서버의 `127.0.0.1:14377`에 연결합니다. 키를 교체한 뒤 컨테이너를 다시 생성하면 새 키가 적용됩니다.
+공개 배포는 `GATEWAY_MODEL_DIR`에 모델, `GATEWAY_KEYRING_DIR`에 모든 클라이언트 키를 검증할 `keys.sqlite3`를 둡니다. 두 디렉터리와 `GATEWAY_ORIGIN_KEY_FILE`은 절대경로로 설정하세요. 후자는 프록시와 추론 서버 사이에서만 쓰는 내부 자격증명 파일입니다. 소유자 전용 디렉터리에 `secrets.token_urlsafe(48)`로 생성한 값을 저장하고, Codex 호스트의 Windows 실행 스크립트에도 같은 값을 담은 파일을 `-KeyFile`로 지정합니다.
 
-두 API를 한 도메인에서 운영할 때는 같은 명령에 `--profile public`을 `up` 앞에 추가하고 HTTPS 터널을 `127.0.0.1:14379`에 연결합니다. 프록시가 임베딩 요청은 14377번, Responses 요청은 14378번으로 전달합니다. 두 서버에 서로 다른 키를 설정합니다. Codex가 다른 컴퓨터에서 실행된다면 SSH 원격 포워딩으로 서버의 14378번 루프백 포트와 Codex Gateway를 연결합니다. Codex 컴퓨터의 로그인 세션과 터널은 Responses 호출에 필요합니다.
+```bash
+install -d -m 700 "${GATEWAY_KEYRING_DIR:?}"
+python3 src/llm_gateway/keys.py --db "$GATEWAY_KEYRING_DIR/keys.sqlite3" import-key \
+  --name team-project --from-file "${EXISTING_CLIENT_KEY_FILE:?}" \
+  --expires-at '2027-01-01T00:00:00+09:00'
+```
+
+기존 키가 여러 개면 같은 데이터베이스에 서로 다른 이름으로 등록합니다. 새 키 발급, 상태 조회, 개별 회수에는 같은 CLI의 `issue`, `list`, `revoke` 명령을 사용합니다. [API 키 관리](https://llm-gateway.pydemia.ai/docs/keys/)
+
+`docker compose -f deploy/embeddings/compose.yaml --profile public up -d --build`로 시작하고 HTTPS 터널을 `127.0.0.1:14379`에 연결합니다. 프록시는 14380번의 키 검증 서비스를 통해 각 요청을 인증한 뒤, 임베딩 요청은 14377번, Responses 요청은 14378번으로 전달합니다. Codex가 다른 컴퓨터에서 실행된다면 SSH 원격 포워딩으로 서버의 14378번 루프백 포트와 Codex Gateway를 연결합니다. Codex 컴퓨터의 로그인 세션과 터널은 Responses 호출에 필요합니다.
 
 ## Codex 모드 설치와 실행
 
@@ -88,6 +103,8 @@ set +a
 `python -m llm_gateway --port 18080`도 같습니다. 기본 포트는 18080이며,
 서버는 항상 `127.0.0.1`에 bind합니다. 다른 프로세스가 접근할 때는 같은
 호스트의 loopback 주소와 Gateway Bearer 키를 사용합니다.
+
+단독 실행에서도 `LLM_GATEWAY_KEY_DB`를 지정하면 그 데이터베이스의 키로 인증합니다. 위 공개 배포에서는 프록시 앞단에서 통합 키를 검증하고 추론 서버에는 내부 자격증명을 전달합니다.
 
 | 환경변수 | 의미 |
 |---|---|

@@ -1,3 +1,3 @@
 export default {
-  guide: ['intro', 'embeddings', 'responses', 'errors'],
+  guide: ['intro', 'embeddings', 'responses', 'keys', 'errors'],
 };

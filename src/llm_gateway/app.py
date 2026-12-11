@@ -21,6 +21,7 @@ from uuid import uuid4
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from llm_gateway.keys import KeyRegistryError, active_key
 from llm_gateway.protocol import (
     GatewayError,
     PreparedChat,
@@ -33,6 +34,15 @@ from llm_gateway.runner import CodexResult, CodexRunner
 _MAX_REQUEST_BYTES = 2 * 1024 * 1024
 Backend = Callable[[PreparedChat], Awaitable[CodexResult]]
 logger = logging.getLogger(__name__)
+
+
+def _key_db_from_environment() -> Path | None:
+    value = os.environ.get("LLM_GATEWAY_KEY_DB")
+    if value is None:
+        return None
+    if not value.strip():
+        raise ValueError("LLM_GATEWAY_KEY_DB에는 키 데이터베이스 경로가 필요합니다.")
+    return Path(value)
 
 
 def _validate_api_key(api_key: str) -> None:
@@ -48,11 +58,12 @@ def _validate_api_key(api_key: str) -> None:
 class GatewaySettings:
     model: str
     effort: str
-    api_key: str = field(repr=False)
+    api_key: str = field(default="", repr=False)
     binary: str = "codex"
     timeout_seconds: float = 120
     fallback_models: tuple[str, ...] = ()
     azure_deployment: str | None = None
+    key_db: Path | None = None
 
     def __post_init__(self) -> None:
         if not self.model.strip() or self.effort not in {
@@ -64,7 +75,8 @@ class GatewaySettings:
             "ultra",
         }:
             raise ValueError("Gateway의 model과 effort를 명시해야 합니다.")
-        _validate_api_key(self.api_key)
+        if self.key_db is None:
+            _validate_api_key(self.api_key)
         if not math.isfinite(self.timeout_seconds) or not 0 < self.timeout_seconds <= 900:
             raise ValueError("Gateway timeout은 0초 초과 900초 이하여야 합니다.")
         if (
@@ -89,10 +101,12 @@ class GatewaySettings:
             raise ValueError("Gateway fallback 모델 설정은 JSON 배열이어야 합니다.") from None
         if not isinstance(fallback_models, list):
             raise ValueError("Gateway fallback 모델 설정은 JSON 배열이어야 합니다.")
+        key_db = _key_db_from_environment()
         return cls(
             model=os.environ.get("LOCAL_CODEX_GATEWAY_MODEL", ""),
             effort=os.environ.get("LOCAL_CODEX_GATEWAY_EFFORT", ""),
-            api_key=os.environ.get("LOCAL_CODEX_GATEWAY_API_KEY", ""),
+            api_key=os.environ.get("LOCAL_CODEX_GATEWAY_API_KEY", "") if key_db is None else "",
+            key_db=key_db,
             binary=os.environ.get("LOCAL_CODEX_GATEWAY_BINARY", "codex"),
             timeout_seconds=float(os.environ.get("LOCAL_CODEX_GATEWAY_TIMEOUT", "120")),
             fallback_models=tuple(fallback_models),
@@ -142,7 +156,23 @@ async def _request_object(request: Request) -> dict[str, Any]:
     return payload
 
 
-def _authenticated_app(title: str, api_key: str) -> FastAPI:
+async def _authorized(supplied: str, api_key: str, key_db: Path | None) -> bool:
+    if not supplied.startswith("Bearer "):
+        return False
+    token = supplied.removeprefix("Bearer ")
+    if not token or not token.isascii():
+        return False
+    if key_db is None:
+        return secrets.compare_digest(token, api_key)
+    try:
+        return await asyncio.to_thread(active_key, key_db, token)
+    except KeyRegistryError:
+        raise GatewayError(
+            503, "key_registry_unavailable", "Gateway 인증 저장소를 사용할 수 없습니다.",
+        ) from None
+
+
+def _authenticated_app(title: str, api_key: str, key_db: Path | None) -> FastAPI:
     app = FastAPI(title=title, docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.middleware("http")
@@ -169,10 +199,7 @@ def _authenticated_app(title: str, api_key: str) -> FastAPI:
             supplied = request.headers.get("authorization", "")
             if azure_request and not supplied:
                 supplied = "Bearer " + request.headers.get("api-key", "")
-            if not secrets.compare_digest(
-                supplied.encode("utf-8"),
-                ("Bearer " + api_key).encode("ascii"),
-            ):
+            if not await _authorized(supplied, api_key, key_db):
                 raise GatewayError(401, "unauthorized", "Gateway 인증이 필요합니다.")
             response = await call_next(request)
             response.headers["Cache-Control"] = "no-store"
@@ -187,16 +214,65 @@ def _authenticated_app(title: str, api_key: str) -> FastAPI:
     return app
 
 
+def _public_models_from_environment() -> list[str]:
+    message = "LLM_GATEWAY_PUBLIC_MODELS에는 중복 없는 모델 이름의 JSON 배열이 필요합니다."
+    segment = r"[A-Za-z0-9][A-Za-z0-9._:-]*"
+    try:
+        models = json.loads(os.environ.get("LLM_GATEWAY_PUBLIC_MODELS", ""))
+    except (ValueError, RecursionError):
+        raise ValueError(message) from None
+    if (
+        not isinstance(models, list)
+        or not models
+        or any(
+            not isinstance(model, str)
+            or not re.fullmatch(rf"{segment}(/{segment})*", model)
+            for model in models
+        )
+        or len(set(models)) != len(models)
+    ):
+        raise ValueError(message)
+    return models
+
+
+def create_key_authority_app() -> FastAPI:
+    """Authenticate reverse-proxy subrequests without starting an inference backend."""
+    key_db = _key_db_from_environment()
+    if key_db is None:
+        raise ValueError("키 인증 서버에는 LLM_GATEWAY_KEY_DB 설정이 필요합니다.")
+    model_ids = _public_models_from_environment()
+    app = _authenticated_app("pydemia LLM Gateway – Key authority", "", key_db)
+
+    @app.get("/check", status_code=204)
+    async def check() -> Response:
+        return Response(status_code=204)
+
+    @app.get("/v1/models")
+    async def models() -> dict[str, Any]:
+        return {
+            "object": "list",
+            "data": [
+                {"id": model, "object": "model", "created": 0, "owned_by": "pydemia"}
+                for model in model_ids
+            ],
+        }
+
+    return app
+
+
 def create_embeddings_app() -> FastAPI:
-    """Serve the named embedding model with a dedicated gateway credential."""
-    key_path = os.environ.get("LLM_GATEWAY_EMBEDDINGS_API_KEY_FILE")
-    if not key_path:
-        raise ValueError("Set LLM_GATEWAY_EMBEDDINGS_API_KEY_FILE to the team key file.")
-    key = Path(key_path).read_text(encoding="ascii").strip()
-    _validate_api_key(key)
+    """Serve the named embedding model with registry or legacy file authentication."""
+    key_db = _key_db_from_environment()
+    key = ""
+    if key_db is None:
+        key_path = os.environ.get("LLM_GATEWAY_EMBEDDINGS_API_KEY_FILE")
+        if not key_path:
+            raise ValueError("Set LLM_GATEWAY_EMBEDDINGS_API_KEY_FILE to the team key file.")
+        key = Path(key_path).read_text(encoding="ascii").strip()
+        _validate_api_key(key)
     from llm_gateway.e5 import embedding_router
 
-    app = _authenticated_app("pydemia LLM Gateway – Embeddings", key)
+    app = _authenticated_app("pydemia LLM Gateway – Embeddings", key, key_db)
     app.include_router(embedding_router())
     return app
 
@@ -218,7 +294,7 @@ def create_app(
             fallback_models=selected.fallback_models,
         )
     run = backend
-    app = _authenticated_app("Local Codex test gateway", selected.api_key)
+    app = _authenticated_app("Local Codex test gateway", selected.api_key, selected.key_db)
 
     @app.get("/health/ready")
     async def readiness() -> dict[str, Any]:

@@ -14,7 +14,7 @@ import TabItem from '@theme/TabItem';
 
 ## 실행 예제
 
-[실행 준비](./intro.md#setup)를 마치고 임베딩 키를 사용하세요. cURL과 Node.js는 `PYDEMIA_EMBEDDINGS_API_KEY`를 읽습니다.
+[실행 준비](./intro.md#setup)에서 설정한 `PYDEMIA_LLM_GATEWAY_API_KEY`를 사용합니다.
 
 <Tabs groupId="language">
 <TabItem value="python" label="Python">
@@ -24,7 +24,7 @@ import os
 from getpass import getpass
 from openai import OpenAI
 
-key = os.getenv("PYDEMIA_EMBEDDINGS_API_KEY") or getpass("임베딩 키: ")
+key = os.getenv("PYDEMIA_LLM_GATEWAY_API_KEY") or getpass("API 키: ")
 client = OpenAI(base_url="https://llm-gateway.pydemia.ai/v1", api_key=key)
 result = client.embeddings.create(
     model="multilingual-e5-small",
@@ -44,7 +44,7 @@ print(sum(a * b for a, b in zip(query, job))) # 코사인 유사도
 ```bash
 curl --silent --show-error --fail-with-body \
   'https://llm-gateway.pydemia.ai/v1/embeddings' \
-  -H "Authorization: Bearer ${PYDEMIA_EMBEDDINGS_API_KEY:?임베딩 키를 설정하세요}" \
+  -H "Authorization: Bearer ${PYDEMIA_LLM_GATEWAY_API_KEY:?API 키를 설정하세요}" \
   -H 'Content-Type: application/json' \
   --data-binary @- <<'JSON'
 {
@@ -64,8 +64,8 @@ JSON
 ```javascript
 import OpenAI from "openai";
 
-const apiKey = process.env.PYDEMIA_EMBEDDINGS_API_KEY;
-if (!apiKey) throw new Error("PYDEMIA_EMBEDDINGS_API_KEY를 설정하세요.");
+const apiKey = process.env.PYDEMIA_LLM_GATEWAY_API_KEY;
+if (!apiKey) throw new Error("PYDEMIA_LLM_GATEWAY_API_KEY를 설정하세요.");
 const client = new OpenAI({ apiKey, baseURL: "https://llm-gateway.pydemia.ai/v1" });
 const result = await client.embeddings.create({
   model: "multilingual-e5-small",

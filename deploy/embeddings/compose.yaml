@@ -1,8 +1,10 @@
+x-gateway-build: &gateway-build
+  context: ../..
+  dockerfile: deploy/embeddings/Dockerfile
+
 services:
   embeddings:
-    build:
-      context: ../..
-      dockerfile: deploy/embeddings/Dockerfile
+    build: *gateway-build
     restart: unless-stopped
     network_mode: host
     user: "${GATEWAY_UID:-1000}:${GATEWAY_GID:-1000}"
@@ -14,17 +16,34 @@ services:
     tmpfs:
       - /tmp
     environment:
-      LLM_GATEWAY_EMBEDDINGS_API_KEY_FILE: /run/secrets/team-key
+      LLM_GATEWAY_EMBEDDINGS_API_KEY_FILE: /run/secrets/origin-key
       JOBS_EMBEDDING_DIR: /models
     volumes:
       - "${GATEWAY_MODEL_DIR:?set an absolute model cache directory}:/models"
-      - "${GATEWAY_TEAM_KEY_FILE:?set an absolute team key path}:/run/secrets/team-key:ro"
+      - "${GATEWAY_ORIGIN_KEY_FILE:?set an absolute private origin key path}:/run/secrets/origin-key:ro"
+  key-authority:
+    profiles: [public]
+    build: *gateway-build
+    entrypoint: ["/app/.venv/bin/llm-gateway", "--key-authority", "--port", "14380"]
+    restart: unless-stopped
+    network_mode: host
+    read_only: true
+    user: "${GATEWAY_UID:-1000}:${GATEWAY_GID:-1000}"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    environment:
+      LLM_GATEWAY_KEY_DB: /run/gateway-keys/keys.sqlite3
+      LLM_GATEWAY_PUBLIC_MODELS: '["multilingual-e5-small","gpt-6.1-terra"]'
+    volumes:
+      - "${GATEWAY_KEYRING_DIR:?set an absolute public key registry directory}:/run/gateway-keys:ro"
   public-api:
     profiles: [public]
     build:
       context: ../../website
       dockerfile: ../deploy/embeddings/Dockerfile.docs
-    entrypoint: ["nginx", "-g", "daemon off;"]
+    entrypoint: ["/bin/sh", "/etc/nginx/start-gateway.sh"]
+    depends_on: [key-authority]
     restart: unless-stopped
     network_mode: host
     read_only: true
@@ -36,3 +55,5 @@ services:
       - /tmp
     volumes:
       - ./gateway.nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./start-gateway.sh:/etc/nginx/start-gateway.sh:ro
+      - "${GATEWAY_ORIGIN_KEY_FILE:?set an absolute private origin key path}:/run/secrets/origin-key:ro"
