@@ -1,0 +1,81 @@
+---
+sidebar_label: Codex 응답 생성
+description: Responses API로 채용 공고의 직무와 지원 요건을 한 문장으로 요약합니다.
+---
+
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+# Codex로 공고 요약하기
+
+`POST /v1/responses`
+
+Responses 전용 키와 모델 ID `gpt-6.1-terra`를 사용합니다. 아래 `input`의 예시 공고를 요약할 공고 본문으로 바꾸세요.
+
+## 실행 예제
+
+[실행 준비](./intro.md#setup)를 마치고 Responses 키를 사용하세요. cURL과 Node.js는 `PYDEMIA_RESPONSES_API_KEY`를 읽습니다.
+
+<Tabs groupId="language">
+<TabItem value="python" label="Python">
+
+```python
+import os
+from getpass import getpass
+from openai import OpenAI
+
+key = os.getenv("PYDEMIA_RESPONSES_API_KEY") or getpass("Responses 키: ")
+client = OpenAI(base_url="https://llm-gateway.pydemia.ai/v1", api_key=key)
+response = client.responses.create(
+    model="gpt-6.1-terra",
+    instructions="공고에 적힌 직무와 지원 요건을 한 문장으로 요약하세요.",
+    input="SQL로 매출 데이터를 분석할 신입 분석가를 모집합니다.",
+    store=False,
+)
+print(response.output_text)
+```
+
+</TabItem>
+<TabItem value="bash" label="cURL (Bash)">
+
+```bash
+curl --silent --show-error --fail-with-body \
+  'https://llm-gateway.pydemia.ai/v1/responses' \
+  -H "Authorization: Bearer ${PYDEMIA_RESPONSES_API_KEY:?Responses 키를 설정하세요}" \
+  -H 'Content-Type: application/json' \
+  --data-binary @- <<'JSON'
+{
+  "model": "gpt-6.1-terra",
+  "instructions": "공고에 적힌 직무와 지원 요건을 한 문장으로 요약하세요.",
+  "input": "SQL로 매출 데이터를 분석할 신입 분석가를 모집합니다.",
+  "store": false
+}
+JSON
+```
+
+이 예제의 요약문은 JSON 응답의 `output[0].content[0].text`에 있습니다.
+
+</TabItem>
+<TabItem value="javascript" label="JavaScript / TypeScript (Node.js)">
+
+```javascript
+import OpenAI from "openai";
+
+const apiKey = process.env.PYDEMIA_RESPONSES_API_KEY;
+if (!apiKey) throw new Error("PYDEMIA_RESPONSES_API_KEY를 설정하세요.");
+const client = new OpenAI({ apiKey, baseURL: "https://llm-gateway.pydemia.ai/v1" });
+const response = await client.responses.create({
+  model: "gpt-6.1-terra",
+  instructions: "공고에 적힌 직무와 지원 요건을 한 문장으로 요약하세요.",
+  input: "SQL로 매출 데이터를 분석할 신입 분석가를 모집합니다.",
+  store: false,
+});
+console.log(response.output_text);
+```
+
+</TabItem>
+</Tabs>
+
+## 응답과 후속 질문
+
+Python과 Node.js 예제는 `response.output_text`로 요약문을 출력합니다. 응답을 저장하지 않으므로 후속 질문에는 이전 대화 내용을 `input`에 함께 넣으세요. `stream=True`를 사용하면 Codex가 생성을 마친 뒤 이벤트를 받습니다.

@@ -1,0 +1,45 @@
+:root {
+  --ifm-color-primary: #174bbc;
+  --ifm-color-primary-dark: #1544a9;
+  --ifm-color-primary-darker: #1440a0;
+  --ifm-color-primary-darkest: #103584;
+  --ifm-color-primary-light: #1953cf;
+  --ifm-color-primary-lighter: #1b56d8;
+  --ifm-color-primary-lightest: #3670e7;
+  --ifm-line-height-base: 1.75;
+  --ifm-code-font-size: 90%;
+  --ifm-font-family-base: system-ui, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+}
+
+[data-theme='dark'] {
+  --ifm-color-primary: #98bdff;
+  --ifm-color-primary-dark: #70a4ff;
+  --ifm-color-primary-darker: #5b96ff;
+  --ifm-color-primary-darkest: #1e70ff;
+  --ifm-color-primary-light: #c0d6ff;
+  --ifm-color-primary-lighter: #d5e4ff;
+  --ifm-color-primary-lightest: #ebf2ff;
+}
+
+.markdown {
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+.markdown h1:first-child {
+  font-size: clamp(1.85rem, 4vw, 2.6rem);
+}
+
+.markdown .tabs {
+  flex-wrap: wrap;
+  font-size: 0.93rem;
+}
+
+.markdown .tabs__item {
+  padding: 0.65rem 0.8rem;
+}
+
+.markdown pre {
+  word-break: normal;
+  overflow-wrap: normal;
+}

@@ -21,7 +21,9 @@ services:
       - "${GATEWAY_TEAM_KEY_FILE:?set an absolute team key path}:/run/secrets/team-key:ro"
   public-api:
     profiles: [public]
-    image: nginx:1.28-alpine
+    build:
+      context: ../../website
+      dockerfile: ../deploy/embeddings/Dockerfile.docs
     entrypoint: ["nginx", "-g", "daemon off;"]
     restart: unless-stopped
     network_mode: host

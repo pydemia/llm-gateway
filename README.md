@@ -2,6 +2,8 @@
 
 OpenAI 호환 API를 제공하는 Python 패키지입니다. 기본 모드에서는 로그인된 Codex CLI로 Responses와 Chat Completions를 처리합니다. `--embeddings-only` 모드에서는 다국어 E5 모델을 실행합니다.
 
+Python, cURL, JavaScript와 TypeScript 호출 예제는 [LLM Gateway 사용 문서](https://llm-gateway.pydemia.ai/docs/)에서 볼 수 있습니다. 문서 소스는 `website/`에 있으며, 이 디렉터리에서 `npm ci`와 `npm run build`를 실행하면 정적 사이트가 생성됩니다.
+
 ## Codex Responses API
 
 `POST https://llm-gateway.pydemia.ai/v1/responses`는 Responses 전용 Bearer 키를 사용합니다. `GET /v1/models`는 전달한 키로 사용할 수 있는 모델을 반환합니다.
