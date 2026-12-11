@@ -1,20 +1,20 @@
 ---
-sidebar_label: Codex 응답 생성
-description: Responses API로 채용 공고의 직무와 지원 요건을 한 문장으로 요약합니다.
+sidebar_label: Responses
+description: OpenAI SDK에서 Codex로 텍스트 응답을 생성하고 저장한 응답에 후속 질문을 연결합니다.
 ---
 
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
 
-# Codex로 공고 요약하기
+# 텍스트 응답 생성
 
 `POST /v1/responses`
 
-임베딩과 같은 API 키를 사용합니다. 모델 ID는 `gpt-6.1-terra`입니다. 아래 `input`의 예시 공고를 요약할 공고 본문으로 바꾸세요.
+`gpt-6.1-terra`에 질문이나 메시지 배열을 `input`으로 보내세요. `instructions`로 답변 방식을 지정할 수 있습니다. 공고 요약 지침은 자동으로 붙지 않습니다. 공고 본문만 보내 요약하려면 [공고 요약 워크플로](./jobs.mdx#summarize)를 사용하세요.
 
-## 실행 예제
+## 한 번만 질문하기
 
-[실행 준비](./intro.md#setup)에서 설정한 `PYDEMIA_LLM_GATEWAY_API_KEY`를 사용합니다.
+[실행 준비](./intro.md#setup)에서 설정한 `PYDEMIA_LLM_GATEWAY_API_KEY`를 사용합니다. 아래 예제는 `store`를 `false`로 지정해 응답을 저장하지 않습니다.
 
 <Tabs groupId="language">
 <TabItem value="python" label="Python">
@@ -28,8 +28,8 @@ key = os.getenv("PYDEMIA_LLM_GATEWAY_API_KEY") or getpass("API 키: ")
 client = OpenAI(base_url="https://llm-gateway.pydemia.ai/v1", api_key=key)
 response = client.responses.create(
     model="gpt-6.1-terra",
-    instructions="공고에 적힌 직무와 지원 요건을 한 문장으로 요약하세요.",
-    input="SQL로 매출 데이터를 분석할 신입 분석가를 모집합니다.",
+    instructions="초등학생도 이해할 수 있게 두 문장으로 설명하세요.",
+    input="달의 모양은 왜 매일 달라 보이나요?",
     store=False,
 )
 print(response.output_text)
@@ -46,14 +46,12 @@ curl --silent --show-error --fail-with-body \
   --data-binary @- <<'JSON'
 {
   "model": "gpt-6.1-terra",
-  "instructions": "공고에 적힌 직무와 지원 요건을 한 문장으로 요약하세요.",
-  "input": "SQL로 매출 데이터를 분석할 신입 분석가를 모집합니다.",
+  "instructions": "초등학생도 이해할 수 있게 두 문장으로 설명하세요.",
+  "input": "달의 모양은 왜 매일 달라 보이나요?",
   "store": false
 }
 JSON
 ```
-
-이 예제의 요약문은 JSON 응답의 `output[0].content[0].text`에 있습니다.
 
 </TabItem>
 <TabItem value="javascript" label="JavaScript / TypeScript (Node.js)">
@@ -66,8 +64,8 @@ if (!apiKey) throw new Error("PYDEMIA_LLM_GATEWAY_API_KEY를 설정하세요.");
 const client = new OpenAI({ apiKey, baseURL: "https://llm-gateway.pydemia.ai/v1" });
 const response = await client.responses.create({
   model: "gpt-6.1-terra",
-  instructions: "공고에 적힌 직무와 지원 요건을 한 문장으로 요약하세요.",
-  input: "SQL로 매출 데이터를 분석할 신입 분석가를 모집합니다.",
+  instructions: "초등학생도 이해할 수 있게 두 문장으로 설명하세요.",
+  input: "달의 모양은 왜 매일 달라 보이나요?",
   store: false,
 });
 console.log(response.output_text);
@@ -76,6 +74,45 @@ console.log(response.output_text);
 </TabItem>
 </Tabs>
 
-## 응답과 후속 질문
+Python과 Node.js SDK는 `response.output_text`로 답변을 읽습니다. 이 예제의 cURL 응답에서는 `output[0].content[0].text`를 확인하세요. 함수 호출까지 요청했다면 `output`의 각 항목을 `type`에 따라 처리하세요.
 
-Python과 Node.js 예제는 `response.output_text`로 요약문을 출력합니다. 응답을 저장하지 않으므로 후속 질문에는 이전 대화 내용을 `input`에 함께 넣으세요. `stream=True`를 사용하면 Codex가 생성을 마친 뒤 이벤트를 받습니다.
+## 저장한 응답에 후속 질문하기
+
+기본값은 `store: true`입니다. 게이트웨이는 생성 시점부터 30일간 응답과 대화 문맥을 보관합니다. 저장한 응답은 요청에 사용한 API 키로만 접근할 수 있습니다. 키를 공유하면 응답 ID를 아는 다른 사용자도 같은 키로 읽을 수 있습니다.
+
+위 Python 예제에서 만든 `client`로 실행하세요. 이전 요청의 `instructions`는 다음 요청으로 이어지지 않으므로 계속 적용할 지침은 다시 지정합니다.
+
+```python
+first = client.responses.create(
+    model="gpt-6.1-terra",
+    input="달의 위상 변화를 설명하세요.",
+    store=True,
+)
+follow_up = client.responses.create(
+    model="gpt-6.1-terra",
+    previous_response_id=first.id,
+    input="그 주기는 며칠인가요?",
+    store=False,
+)
+print(follow_up.output_text)
+client.responses.delete(first.id)
+```
+
+| 작업 | 경로 |
+| --- | --- |
+| 저장한 응답 조회 | `GET /v1/responses/{id}` |
+| 입력 항목 조회 | `GET /v1/responses/{id}/input_items` |
+| 응답 삭제 | `DELETE /v1/responses/{id}` |
+| 백그라운드 생성 취소 | `POST /v1/responses/{id}/cancel` |
+
+`background: true`로 생성하면 응답 ID를 먼저 받아 조회 경로로 진행 상태를 확인할 수 있습니다. 백그라운드 작업에는 저장이 필요하므로 `store: false`와 함께 사용할 수 없습니다. 실행 중인 응답을 삭제하려면 먼저 작업을 취소하세요.
+
+삭제해도 별도로 저장한 후속 응답에는 해당 대화 문맥이 남습니다. 대화를 저장하지 않으려면 매번 `store: false`를 지정하고, 다음 요청의 `input`에 이전 입력과 `response.output`을 포함하세요.
+
+## 지원 범위
+
+- 텍스트, JSON 및 JSON Schema 출력과 함수 호출을 지원합니다. 함수는 호출한 애플리케이션에서 실행해 결과를 돌려주세요.
+- `stream: true`로 서버 전송 이벤트(SSE)를 받을 수 있습니다. 본문은 Codex가 생성을 마친 뒤 전달되므로 토큰별로 실시간 표시되지는 않습니다.
+- 이미지·파일·오디오 입력, 내장 웹 검색 등의 호스팅 도구와 `max_output_tokens`는 지원하지 않습니다. 모델이 필요한 토큰 수를 모두 보고하지 않으면 `usage`는 `null`입니다.
+
+전체 요청 형식은 [OpenAI Responses API 참조](https://developers.openai.com/api/reference/resources/responses/methods/create/)에서 확인하세요. 이 게이트웨이는 로컬 Codex CLI로 위 기능을 제공합니다.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
@@ -11,7 +12,6 @@ import os
 import re
 import secrets
 import shutil
-import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,7 +19,7 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response
 
 from llm_gateway.keys import KeyRegistryError, active_key
 from llm_gateway.protocol import (
@@ -28,10 +28,11 @@ from llm_gateway.protocol import (
     completion,
     prepare_chat,
 )
-from llm_gateway.responses import completed_response, prepare_response, response_events
+from llm_gateway.response_routes import responses_router
 from llm_gateway.runner import CodexResult, CodexRunner
 
 _MAX_REQUEST_BYTES = 2 * 1024 * 1024
+_STANDARD_PATHS = ("/v1/responses", "/v1/embeddings", "/v1/models")
 Backend = Callable[[PreparedChat], Awaitable[CodexResult]]
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,8 @@ class GatewaySettings:
     fallback_models: tuple[str, ...] = ()
     azure_deployment: str | None = None
     key_db: Path | None = None
+    response_db: Path | None = None
+    trust_proxy_owner: bool = False
 
     def __post_init__(self) -> None:
         if not self.model.strip() or self.effort not in {
@@ -107,6 +110,11 @@ class GatewaySettings:
             effort=os.environ.get("LOCAL_CODEX_GATEWAY_EFFORT", ""),
             api_key=os.environ.get("LOCAL_CODEX_GATEWAY_API_KEY", "") if key_db is None else "",
             key_db=key_db,
+            response_db=(
+                Path(os.environ["LLM_GATEWAY_RESPONSE_DB"])
+                if os.environ.get("LLM_GATEWAY_RESPONSE_DB") else None
+            ),
+            trust_proxy_owner=os.environ.get("LLM_GATEWAY_TRUST_PROXY_OWNER") == "1",
             binary=os.environ.get("LOCAL_CODEX_GATEWAY_BINARY", "codex"),
             timeout_seconds=float(os.environ.get("LOCAL_CODEX_GATEWAY_TIMEOUT", "120")),
             fallback_models=tuple(fallback_models),
@@ -114,7 +122,7 @@ class GatewaySettings:
         )
 
 
-def _error(error: GatewayError, request_id: str) -> JSONResponse:
+def _error(error: GatewayError, request_id: str, *, standard: bool = False) -> JSONResponse:
     if error.status_code >= 500:
         logger.warning(
             "Local Codex Gateway failed: request_id=%s status=%s code=%s",
@@ -124,11 +132,16 @@ def _error(error: GatewayError, request_id: str) -> JSONResponse:
         status_code=error.status_code,
         content={
             "error": {
-                "type": "local_codex_gateway_error",
-                "code": error.code,
+                "type": (
+                    "server_error" if error.status_code >= 500
+                    else "rate_limit_error" if error.status_code == 429
+                    else "invalid_request_error"
+                ),
+                "code": "invalid_api_key" if standard and error.status_code == 401 else error.code,
                 "message": error.message,
+                "param": error.param,
             },
-            "request_id": request_id,
+            **({} if standard else {"request_id": request_id}),
         },
         headers={"X-Request-ID": request_id, "Cache-Control": "no-store"},
     )
@@ -149,6 +162,8 @@ async def _request_object(request: Request) -> dict[str, Any]:
             raise GatewayError(413, "request_too_large", "Gateway 요청 상한을 초과했습니다.")
     try:
         payload = json.loads(body)
+        # Escaped surrogate code points and non-finite values cannot go to the model or JSON wire.
+        json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (ValueError, UnicodeDecodeError, RecursionError):
         raise GatewayError(400, "invalid_json", "JSON 요청이 필요합니다.") from None
     if not isinstance(payload, dict):
@@ -201,15 +216,18 @@ def _authenticated_app(title: str, api_key: str, key_db: Path | None) -> FastAPI
                 supplied = "Bearer " + request.headers.get("api-key", "")
             if not await _authorized(supplied, api_key, key_db):
                 raise GatewayError(401, "unauthorized", "Gateway 인증이 필요합니다.")
+            request.state.key_owner = hashlib.sha256(supplied.encode("ascii")).hexdigest()
             response = await call_next(request)
             response.headers["Cache-Control"] = "no-store"
+            response.headers.setdefault("X-Request-ID", request_id)
             return response
         except GatewayError as error:
-            return _error(error, request_id)
+            return _error(error, request_id, standard=request.url.path.startswith(_STANDARD_PATHS))
 
     @app.exception_handler(GatewayError)
     async def gateway_error(request: Request, error: GatewayError) -> Response:
-        return _error(error, "local_" + uuid4().hex)
+        return _error(error, "local_" + uuid4().hex,
+                      standard=request.url.path.startswith(_STANDARD_PATHS))
 
     return app
 
@@ -244,8 +262,8 @@ def create_key_authority_app() -> FastAPI:
     app = _authenticated_app("pydemia LLM Gateway – Key authority", "", key_db)
 
     @app.get("/check", status_code=204)
-    async def check() -> Response:
-        return Response(status_code=204)
+    async def check(request: Request) -> Response:
+        return Response(status_code=204, headers={"X-Gateway-Owner": request.state.key_owner})
 
     @app.get("/v1/models")
     async def models() -> dict[str, Any]:
@@ -315,19 +333,28 @@ def create_app(
             "data": [{"id": selected.model, "object": "model", "owned_by": "local-codex-test"}],
         }
 
+    slots = asyncio.Semaphore(2)
+
+    async def infer(prepared: PreparedChat) -> CodexResult:
+        if slots.locked():
+            raise GatewayError(429, "rate_limit_exceeded", "Codex가 사용 중입니다.")
+        async with slots:
+            try:
+                async with asyncio.timeout(selected.timeout_seconds):
+                    return await run(prepared)
+            except TimeoutError:
+                raise GatewayError(
+                    504, "codex_timeout", "Codex 모델 응답 시간이 초과됐습니다."
+                ) from None
+
     async def run_codex(request: Request, prepared: PreparedChat) -> CodexResult:
-        task = asyncio.ensure_future(run(prepared))
+        task = asyncio.create_task(infer(prepared))
         disconnected = asyncio.create_task(_watch_disconnect(request))
         try:
-            async with asyncio.timeout(selected.timeout_seconds):
-                await asyncio.wait((task, disconnected), return_when=asyncio.FIRST_COMPLETED)
-                if not task.done():
-                    raise GatewayError(499, "client_disconnected", "호출 연결이 종료됐습니다.")
-                return await task
-        except TimeoutError:
-            raise GatewayError(
-                504, "codex_timeout", "Codex 모델 응답 시간이 초과됐습니다."
-            ) from None
+            await asyncio.wait((task, disconnected), return_when=asyncio.FIRST_COMPLETED)
+            if not task.done():
+                raise GatewayError(499, "client_disconnected", "호출 연결이 종료됐습니다.")
+            return await task
         finally:
             task.cancel()
             disconnected.cancel()
@@ -357,18 +384,11 @@ def create_app(
             raise GatewayError(404, "unknown_deployment", "설정된 Azure deployment가 아닙니다.")
         return await complete_chat(request, client_model=deployment)
 
-    @app.post("/v1/responses")
-    async def responses(request: Request) -> Response:
-        payload = await _request_object(request)
-        prepared = prepare_response(payload, model=selected.model, effort=selected.effort)
-        created_at = int(time.time())
-        result = await run_codex(request, prepared)
-        response = completed_response(
-            payload, prepared, result, model=selected.model, created_at=created_at,
-        )
-        if payload.get("stream"):
-            return StreamingResponse(response_events(response), media_type="text/event-stream")
-        return JSONResponse(response)
+    app.include_router(responses_router(
+        model=selected.model, effort=selected.effort, database=selected.response_db,
+        trust_proxy_owner=selected.trust_proxy_owner, read_object=_request_object,
+        run_foreground=run_codex, infer=infer,
+    ))
 
     @app.post("/v1/embeddings")
     async def unsupported() -> None:

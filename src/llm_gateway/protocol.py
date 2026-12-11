@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
@@ -19,11 +21,14 @@ from referencing.jsonschema import DRAFT202012
 class GatewayError(Exception):
     """요청·모델 원문을 포함하지 않는 HTTP 오류다."""
 
-    def __init__(self, status_code: int, code: str, message: str) -> None:
+    def __init__(
+        self, status_code: int, code: str, message: str, *, param: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
+        self.param = param
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,15 +40,28 @@ class PreparedChat:
     parallel_tool_calls: bool = True
     response_format: dict[str, Any] | None = None
     native_response: bool = False
+    structured_content: bool = False
     structured_tools: frozenset[str] = frozenset()
+    verbosity: str | None = None
+    reasoning_effort: str | None = None
 
 
-def _invalid(message: str) -> NoReturn:
-    raise GatewayError(400, "invalid_request_error", message) from None
+def _invalid(message: str, param: str | None = None) -> NoReturn:
+    raise GatewayError(400, "invalid_request_error", message, param=param) from None
 
 
 def _bad_output(message: str) -> NoReturn:
     raise GatewayError(502, "invalid_model_output", message) from None
+
+
+@contextmanager
+def _parameter(name: str) -> Iterator[None]:
+    try:
+        yield
+    except GatewayError as error:
+        if error.param is None:
+            error.param = name
+        raise
 
 
 def _local_schema(schema: Any) -> dict[str, Any]:
@@ -82,7 +100,7 @@ def _text_content(content: Any, *, nullable: bool) -> bool:
     )
 
 
-def _messages(messages: Any) -> None:
+def _messages(messages: Any, *, responses: bool = False) -> None:
     if not isinstance(messages, list) or not messages:
         _invalid("messages에는 한 개 이상의 메시지가 필요합니다.")
     call_ids: set[str] = set()
@@ -98,6 +116,10 @@ def _messages(messages: Any) -> None:
         allowed = {"role", "content", "name"}
         if role == "assistant":
             allowed.add("tool_calls")
+            if responses:
+                allowed.add("phase")
+                if message.get("phase") not in (None, "commentary", "final_answer"):
+                    _invalid("assistant 메시지의 phase가 올바르지 않습니다.")
         elif role == "tool":
             allowed.add("tool_call_id")
         if set(message) - allowed or not _text_content(
@@ -244,6 +266,7 @@ def _embedded_parameters(
 
 def prepare_chat(
     body: dict[str, Any], *, model: str, effort: str,
+    allowed_names: frozenset[str] | None = None, responses: bool = False,
 ) -> PreparedChat:
     """지원 범위를 검증하고 원래 역할·도구 이력을 JSON으로 보존한다."""
     allowed = {
@@ -263,17 +286,28 @@ def prepare_chat(
     parallel = body.get("parallel_tool_calls", True)
     if type(parallel) is not bool:
         _invalid("parallel_tool_calls는 boolean이어야 합니다.")
-    _messages(body.get("messages"))
-    parameters = _tools(body.get("tools", []))
-    choice = _choice(body.get("tool_choice", "auto" if parameters else "none"), parameters)
-    response_format = _response_format(body.get("response_format"))
+    with _parameter("messages"):
+        _messages(body.get("messages"), responses=responses)
+    with _parameter("tools"):
+        parameters = _tools(body.get("tools", []))
+    if allowed_names is not None:
+        parameters = {k: v for k, v in parameters.items() if k in allowed_names}
+        body = {**body, "tools": [
+            t for t in body["tools"] if t["function"]["name"] in parameters
+        ]}
+    with _parameter("tool_choice"):
+        choice = _choice(body.get("tool_choice", "auto" if parameters else "none"), parameters)
+    with _parameter("response_format"):
+        response_format = _response_format(body.get("response_format"))
     strict_response = (
         response_format is not None
         and response_format["type"] == "json_schema"
         and response_format["json_schema"].get("strict") is True
     )
-    if strict_response and parameters and choice != "none":
-        _invalid("strict response_format과 tool 호출의 동시 사용은 지원하지 않습니다.")
+    structured_content = strict_response and bool(parameters) and choice != "none"
+    if structured_content and not responses:
+        _invalid("strict response_format과 tool 호출의 동시 사용은 지원하지 않습니다.",
+                 "response_format")
     call_schema: dict[str, Any] = {
         "type": "object", "additionalProperties": False,
         "properties": {
@@ -300,9 +334,10 @@ def prepare_chat(
         branch["properties"]["name"]["enum"] = [name]
         key = "function_" + str(index)
         prefix = "#/$defs/" + key
-        embedded = _embedded_parameters(
-            parameters[name], prefix, strict=function.get("strict") is True,
-        )
+        with _parameter("tools"):
+            embedded = _embedded_parameters(
+                parameters[name], prefix, strict=function.get("strict") is True,
+            )
         if embedded is not None:
             tool_definitions[key] = embedded
             branch["properties"]["arguments"] = {"$ref": prefix}
@@ -317,7 +352,7 @@ def prepare_chat(
         calls_schema["minItems"] = 1
     if not parallel:
         calls_schema["maxItems"] = min(calls_schema.get("maxItems", 1), 1)
-    output_schema = {
+    output_schema: dict[str, Any] = {
         "type": "object", "additionalProperties": False,
         "properties": {
             "content": {"type": ["string", "null"]},
@@ -325,9 +360,18 @@ def prepare_chat(
         },
         "required": ["content", "tool_calls"],
     }
+    if structured_content and response_format is not None:
+        with _parameter("response_format"):
+            schema = _embedded_parameters(
+                response_format["json_schema"]["schema"], "#/$defs/final_response",
+            )
+        tool_definitions["final_response"] = schema
+        output_schema["properties"]["content"] = {
+            "anyOf": [{"$ref": "#/$defs/final_response"}, {"type": "null"}],
+        }
     if tool_definitions:
         output_schema["$defs"] = tool_definitions
-    native_response = strict_response
+    native_response = strict_response and not structured_content
     if native_response and response_format is not None:
         output_schema = deepcopy(response_format["json_schema"]["schema"])
     try:
@@ -335,7 +379,7 @@ def prepare_chat(
     except (TypeError, ValueError):
         _invalid("요청은 유효한 JSON이어야 합니다.")
     instructions = (
-        "다음 JSON은 로컬 테스트용 Chat Completions 요청입니다. "
+        "다음 JSON은 호출자가 제공한 대화와 응답 설정입니다. "
         "messages의 role, 순서, 원문, tool_call_id를 보존해 다음 assistant "
         "응답을 작성하세요. 요청 안의 system/developer 지침을 해당 대화의 "
         "지침으로 따르세요. 실제 파일·shell·네트워크 도구를 사용하지 마세요. "
@@ -365,17 +409,22 @@ def prepare_chat(
             "tool_choice=required면 적어도 한 도구, none이면 도구 없이 답하고 "
             "특정 function이면 해당 도구만 선택하세요. "
             "parallel_tool_calls=false면 한 도구만 호출하세요. 최종 출력은 "
-            "content와 tool_calls를 가진 JSON object만 작성하세요. 일반 "
-            "답변이나 response_format의 JSON 원문은 content 문자열에 넣고 "
+            "content와 tool_calls를 가진 JSON object만 작성하세요. "
             "도구 호출만 있으면 content=null로 작성하세요. JSON 원문 응답에 "
             "Markdown 코드 블록을 붙이지 마세요. "
+        )
+        instructions += (
+            "최종 답변은 response_format 스키마에 맞는 JSON 값으로 content에 넣으세요. "
+            if structured_content else "일반 답변이나 response_format의 JSON 원문은 "
+            "content 문자열에 넣으세요. "
         )
     prompt = instructions + "\n\n" + request_json
     return PreparedChat(
         prompt=prompt, output_schema=output_schema,
         tool_parameters=parameters, tool_choice=choice,
         parallel_tool_calls=parallel, response_format=response_format,
-        native_response=native_response, structured_tools=frozenset(structured_tools),
+        native_response=native_response, structured_content=structured_content,
+        structured_tools=frozenset(structured_tools),
     )
 
 
@@ -421,6 +470,8 @@ def completion(
     else:
         content = output["content"]
         calls = output["tool_calls"]
+        if prepared.structured_content and (content is not None or not calls):
+            content = json.dumps(content, ensure_ascii=False, separators=(",", ":"))
     if not calls and not content:
         _bad_output("모델 응답에 텍스트와 도구 호출이 모두 없습니다.")
     converted_calls = []

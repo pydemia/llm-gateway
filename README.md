@@ -30,11 +30,13 @@ response = client.responses.create(
 print(response.output_text)
 ```
 
-문자열·메시지 배열 입력, `instructions`, JSON Schema 구조화 출력, function 호출과 도구 결과 입력을 지원합니다. 대화를 이어가려면 이전 입력과 `response.output`을 다음 요청의 `input`에 포함합니다. 응답은 저장하지 않으며 `previous_response_id`는 사용할 수 없습니다. `stream=True`는 Codex가 생성을 마친 뒤 SSE 이벤트를 전달합니다. 이미지·오디오 입력, 내장 웹 검색, `max_output_tokens`는 지원 범위 밖입니다.
+[OpenAI Responses 요청 형식](https://developers.openai.com/api/reference/resources/responses/methods/create/)에 맞춰 문자열·메시지 배열 입력, `instructions`, JSON Schema 구조화 출력, 함수 호출과 도구 결과 입력을 지원합니다. 기본적으로 요청한 API 키별로 응답과 대화 문맥을 30일간 저장합니다. `previous_response_id`로 대화를 이어가거나 `client.responses.retrieve(id)`와 `client.responses.delete(id)`로 저장된 응답을 관리할 수 있습니다. 위 예제는 `store=False`로 저장을 끕니다.
 
-## 팀 임베딩 API
+`background=True`로 생성한 응답은 저장이 필요하며 `client.responses.cancel(id)`로 실행을 취소할 수 있습니다. `stream=True`이면 SSE로 응답하며 본문은 Codex 생성이 끝난 뒤 전달됩니다. 이미지·파일·오디오 입력, 내장 웹 검색, `max_output_tokens`는 지원하지 않습니다.
 
-같은 키로 `POST /v1/embeddings`에 모델 ID `multilingual-e5-small`을 지정합니다.
+## Embeddings API
+
+같은 키로 `POST /v1/embeddings`에 모델 ID `multilingual-e5-small`을 지정합니다. [OpenAI Embeddings 요청 형식](https://developers.openai.com/api/reference/resources/embeddings/methods/create/)을 사용합니다.
 
 ```python
 import os
@@ -46,18 +48,30 @@ client = OpenAI(
 )
 result = client.embeddings.create(
     model="multilingual-e5-small",
-    input=["query: 한국어 검색", "passage: 한국어 문서를 임베딩해 검색합니다."],
+    input=["기차로 여행하기", "철도 여행"],
+    encoding_format="float",
 )
 print(len(result.data[0].embedding))  # 384
 ```
 
-질문에는 `query: `, 문서에는 `passage: `를 붙입니다. 접두어를 생략하면 기본값은 문서입니다. 배치 전체를 질문으로 처리하려면 접두어 없이 `extra_body={"input_type": "query"}`를 전달할 수 있습니다. 명시적인 접두어가 우선합니다. 문자열 한 개 또는 최대 32개의 문자열을 입력할 수 있고, 각 입력은 최대 512토큰으로 자릅니다. 응답은 입력 순서대로 L2 정규화된 384차원 벡터를 반환합니다.
+문자열 또는 E5 토큰 ID 배열을 최대 32개까지 보낼 수 있습니다. 접두어를 추가하거나 공고를 재배열하지 않습니다. 각 입력은 특수 토큰을 포함해 최대 512토큰이며 초과하면 HTTP 400을 반환합니다. 반환값은 L2 정규화된 384차원 벡터이며 `float`와 `base64`를 지원합니다.
 
-### 임베딩 모드 배포
+## 채용 공고 워크플로
+
+기존 Jobs 인덱스와 같은 벡터를 만들려면 아래 첫 번째 경로를 쓰세요. 기존 임베딩 요청 본문을 그대로 보낼 수 있습니다. 두 경로 모두 `/v1` 없이 같은 호스트에 `Authorization: Bearer <API 키>` 헤더로 요청합니다. [언어별 예제](https://llm-gateway.pydemia.ai/docs/jobs/)
+
+| POST 경로 | 요청 본문 예시 | 결과 |
+| --- | --- | --- |
+| `/workflows/jobs/embeddings` | `{"model":"multilingual-e5-small","input":"데이터 분석가","input_type":"query"}` | `data[i].embedding`에 384차원 벡터 |
+| `/workflows/jobs/summarize` | `{"text":"SQL을 사용하는 신입 데이터 분석가를 모집합니다."}` | `summary`에 요약문, `model`에 사용 모델 ID |
+
+공고 임베딩은 `input_type`에 따라 `query: ` 또는 `passage: `를 붙입니다. 기본값은 `passage`이며 각 문자열의 명시적 접두어가 우선합니다. 아카이브 공고는 주요 필드·출처 요약·본문 순으로 정리하고 최대 512토큰으로 자릅니다.
+
+## 임베딩 모드 배포
 
 Python 3.11~3.13 환경에 `uv sync --locked --extra embeddings`로 설치합니다. 최초 기동 시 고정된 ONNX FP16 가중치와 토크나이저를 내려받습니다. [모델 리비전](https://huggingface.co/Xenova/multilingual-e5-small/tree/761b726dd34fb83930e26aab4e9ac3899aa1fa78)
 
-공개 배포는 `GATEWAY_MODEL_DIR`에 모델, `GATEWAY_KEYRING_DIR`에 모든 클라이언트 키를 검증할 `keys.sqlite3`를 둡니다. 두 디렉터리와 `GATEWAY_ORIGIN_KEY_FILE`은 절대경로로 설정하세요. 후자는 프록시와 추론 서버 사이에서만 쓰는 내부 자격증명 파일입니다. 소유자 전용 디렉터리에 `secrets.token_urlsafe(48)`로 생성한 값을 저장하고, Codex 호스트의 Windows 실행 스크립트에도 같은 값을 담은 파일을 `-KeyFile`로 지정합니다.
+공개 배포는 `GATEWAY_MODEL_DIR`에 모델, `GATEWAY_KEYRING_DIR`에 모든 클라이언트 키를 검증할 `keys.sqlite3`를 둡니다. 두 디렉터리와 `GATEWAY_ORIGIN_KEY_FILE`은 절대경로로 설정하세요. 후자는 프록시와 추론 서버 사이에서만 쓰는 내부 자격증명 파일입니다. 소유자 전용 디렉터리에 `secrets.token_urlsafe(48)`로 생성한 값을 저장하고, Codex 호스트의 Windows 실행 스크립트에도 같은 값을 담은 파일을 `-KeyFile`로 지정하고 `-TrustProxyOwner`를 함께 전달합니다. 게이트웨이는 검증한 키별로 저장된 Responses에 접근을 허용합니다. 응답 데이터베이스는 Windows 실행 디렉터리의 `responses.sqlite3`입니다.
 
 ```bash
 install -d -m 700 "${GATEWAY_KEYRING_DIR:?}"
@@ -68,7 +82,7 @@ python3 src/llm_gateway/keys.py --db "$GATEWAY_KEYRING_DIR/keys.sqlite3" import-
 
 기존 키가 여러 개면 같은 데이터베이스에 서로 다른 이름으로 등록합니다. 새 키 발급, 상태 조회, 개별 회수에는 같은 CLI의 `issue`, `list`, `revoke` 명령을 사용합니다. [API 키 관리](https://llm-gateway.pydemia.ai/docs/keys/)
 
-`docker compose -f deploy/embeddings/compose.yaml --profile public up -d --build`로 시작하고 HTTPS 터널을 `127.0.0.1:14379`에 연결합니다. 프록시는 14380번의 키 검증 서비스를 통해 각 요청을 인증한 뒤, 임베딩 요청은 14377번, Responses 요청은 14378번으로 전달합니다. Codex가 다른 컴퓨터에서 실행된다면 SSH 원격 포워딩으로 서버의 14378번 루프백 포트와 Codex Gateway를 연결합니다. Codex 컴퓨터의 로그인 세션과 터널은 Responses 호출에 필요합니다.
+`docker compose -f deploy/embeddings/compose.yaml --profile public up -d --build`로 시작하고 HTTPS 터널을 `127.0.0.1:14379`에 연결합니다. 프록시는 14380번의 키 검증 서비스를 통해 각 요청을 인증한 뒤, 임베딩과 공고 임베딩 요청은 14377번, Responses와 공고 요약 요청은 14378번으로 전달합니다. Codex가 다른 컴퓨터에서 실행된다면 SSH 원격 포워딩으로 서버의 14378번 루프백 포트와 Codex Gateway를 연결합니다. Codex 컴퓨터의 로그인 세션과 터널은 Responses 호출에 필요합니다.
 
 ## Codex 모드 설치와 실행
 
@@ -184,7 +198,7 @@ azure_client.chat.completions.create(
 사용자 Codex 설정과 프로젝트 문서를 로드하지 않고 shell·웹·앱·하위
 agent 등의 도구를 비활성화합니다. CLI에는 `read-only` sandbox를
 지정합니다. Gateway 키와 DB 관련 환경변수는 자식 프로세스에 전달하지
-않으며, 요청 본문과 모델 응답을 별도 로그에 남기지 않습니다. 요청 취소와
+않으며, 요청 본문과 모델 응답을 별도 로그에 남기지 않습니다. Responses의 대화 저장에는 별도의 SQLite 데이터베이스를 사용합니다. 요청 취소와
 timeout 시 POSIX에서는 CLI process group을, Windows에서는 Job Object에 속한 프로세스를 종료합니다. Windows는 `LOCAL_CODEX_GATEWAY_BINARY`에 설치된 네이티브 `codex.exe` 경로를 지정합니다. [Windows 실행 스크립트](deploy/windows/start-responses.ps1)
 
 브라우저의 직접 호출은 거절합니다. 로컬 호스트가 아닌 연결도 거절하며

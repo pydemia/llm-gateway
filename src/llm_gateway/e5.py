@@ -1,4 +1,4 @@
-"""OpenAI-compatible multilingual E5 embeddings using the pinned jobs encoder."""
+"""Serve raw E5 embeddings and the jobs retrieval workflow with one pinned model."""
 
 from __future__ import annotations
 
@@ -37,6 +37,7 @@ _PREFIXES = {"query": "query: ", "passage": "passage: "}
 logger = logging.getLogger(__name__)
 
 Batches = dict[str, list[tuple[int, str]]]
+EmbeddingResult = tuple[npt.NDArray[np.float32], int]
 
 
 def _download(root: Path, name: str, remote: str) -> None:
@@ -86,20 +87,22 @@ def _search_text(text: str) -> str:
     return "\n".join((header, summary.strip(), detail.strip()))
 
 
-def _encode(
-    texts: Sequence[str], context: str,
-) -> tuple[npt.NDArray[np.float32], int]:
+def _encode(texts: Sequence[str], context: str) -> EmbeddingResult:
     tokenizer, session = _model()
     rows = tokenizer.encode_batch([_PREFIXES[context] + _search_text(text) for text in texts])
+    return _infer([row.ids for row in rows], session)
+
+
+def _infer(rows: list[list[int]], session: ort.InferenceSession) -> EmbeddingResult:
     vectors = np.empty((len(rows), DIMENSIONS), dtype=np.float32)
-    ordered = sorted(range(len(rows)), key=lambda index: len(rows[index].ids))
+    ordered = sorted(range(len(rows)), key=lambda index: len(rows[index]))
     for start in range(0, len(ordered), 16):
         batch = ordered[start:start + 16]
-        width = max(len(rows[index].ids) for index in batch)
+        width = max(len(rows[index]) for index in batch)
         ids = np.full((len(batch), width), 1, dtype=np.int64)  # XLM-R padding ID.
         mask = np.zeros_like(ids)
         for row, index in enumerate(batch):
-            token_ids = rows[index].ids
+            token_ids = rows[index]
             ids[row, :len(token_ids)] = token_ids
             mask[row, :len(token_ids)] = 1
         hidden, = session.run(
@@ -107,7 +110,7 @@ def _encode(
         )
         pooled = np.einsum("btd,bt->bd", hidden, mask.astype(np.float32))
         vectors[batch] = pooled / np.maximum(np.linalg.norm(pooled, axis=1, keepdims=True), 1e-12)
-    return vectors, sum(len(row.ids) for row in rows)
+    return vectors, sum(map(len, rows))
 
 
 class _EmbeddingError(Exception):
@@ -157,7 +160,7 @@ async def _read_payload(request: Request) -> dict[str, Any]:
     return payload
 
 
-def _parse_payload(payload: dict[str, Any]) -> tuple[Batches, str]:
+def _encoding_format(payload: dict[str, Any]) -> str:
     model = payload.get("model")
     if not isinstance(model, str) or not model:
         raise _EmbeddingError(400, "Specify the embedding model name.", param="model")
@@ -165,9 +168,6 @@ def _parse_payload(payload: dict[str, Any]) -> tuple[Batches, str]:
         raise _EmbeddingError(
             404, "Embedding model not found.", code="model_not_found", param="model",
         )
-    default_context = payload.get("input_type", "passage")
-    if not isinstance(default_context, str) or default_context not in _PREFIXES:
-        raise _EmbeddingError(400, "input_type must be query or passage.", param="input_type")
     encoding = payload.get("encoding_format", "float")
     if not isinstance(encoding, str) or encoding not in ("float", "base64"):
         raise _EmbeddingError(
@@ -176,6 +176,21 @@ def _parse_payload(payload: dict[str, Any]) -> tuple[Batches, str]:
     dimensions = payload.get("dimensions", DIMENSIONS)
     if type(dimensions) is not int or dimensions != DIMENSIONS:
         raise _EmbeddingError(400, "The model supports 384 dimensions.", param="dimensions")
+    return encoding
+
+
+def _validate_text(text: str) -> None:
+    # The JSON decoder accepts escaped lone surrogates, which the tokenizer rejects.
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise _EmbeddingError(400, "Each input must be valid Unicode.", param="input") from None
+
+
+def _jobs_batches(payload: dict[str, Any]) -> Batches:
+    default_context = payload.get("input_type", "passage")
+    if not isinstance(default_context, str) or default_context not in _PREFIXES:
+        raise _EmbeddingError(400, "input_type must be query or passage.", param="input_type")
 
     inputs = payload.get("input")
     if isinstance(inputs, str):
@@ -189,11 +204,7 @@ def _parse_payload(payload: dict[str, Any]) -> tuple[Batches, str]:
     for index, text in enumerate(inputs):
         if not isinstance(text, str) or not text.strip():
             raise _EmbeddingError(400, "Each input must be a non-empty string.", param="input")
-        # The JSON decoder accepts escaped lone surrogates, which the tokenizer rejects.
-        try:
-            text.encode("utf-8")
-        except UnicodeEncodeError:
-            raise _EmbeddingError(400, "Each input must be valid Unicode.", param="input") from None
+        _validate_text(text)
         context = default_context
         for explicit_context, prefix in _PREFIXES.items():
             marker = prefix.rstrip()
@@ -206,11 +217,12 @@ def _parse_payload(payload: dict[str, Any]) -> tuple[Batches, str]:
                 400, "Each input must contain text after its prefix.", param="input",
             )
         batches[context].append((index, text))
-    return batches, encoding
+    return batches
 
 
-def _embed(batches: Batches, encoding: str) -> dict[str, Any]:
-    data: list[dict[str, Any] | None] = [None] * sum(map(len, batches.values()))
+def _jobs_embeddings(payload: dict[str, Any]) -> EmbeddingResult:
+    batches = _jobs_batches(payload)
+    results = np.empty((sum(map(len, batches.values())), DIMENSIONS), dtype=np.float32)
     token_count = 0
     for context, items in batches.items():
         if not items:
@@ -218,14 +230,69 @@ def _embed(batches: Batches, encoding: str) -> dict[str, Any]:
         indexes, texts = zip(*items, strict=True)
         vectors, tokens = _encode(texts, context)
         token_count += tokens
-        for index, vector in zip(indexes, vectors, strict=True):
-            values: str | list[float]
-            if encoding == "base64":
-                binary = vector.astype("<f4", copy=False).tobytes()
-                values = base64.b64encode(binary).decode("ascii")
-            else:
-                values = vector.tolist()
-            data[index] = {"object": "embedding", "index": index, "embedding": values}
+        results[list(indexes)] = vectors
+    return results, token_count
+
+
+def _standard_embeddings(payload: dict[str, Any]) -> EmbeddingResult:
+    for key in payload:
+        if key not in {"model", "input", "encoding_format", "dimensions", "user"}:
+            # JSON permits escaped lone surrogates, which cannot appear in a UTF-8 response.
+            param = key.encode("utf-8", errors="backslashreplace").decode("utf-8")
+            raise _EmbeddingError(400, "Unknown request parameter.", param=param)
+    if "user" in payload and not isinstance(payload["user"], str):
+        raise _EmbeddingError(400, "user must be a string.", param="user")
+
+    inputs = payload.get("input")
+    if isinstance(inputs, str) or (isinstance(inputs, list) and inputs and type(inputs[0]) is int):
+        inputs = [inputs]
+    if not isinstance(inputs, list) or not 1 <= len(inputs) <= MAX_BATCH:
+        raise _EmbeddingError(400, "Provide between 1 and 32 inputs.", param="input")
+
+    tokenizer, session = _model()
+    if all(isinstance(item, str) for item in inputs):
+        for text in inputs:
+            if not text:
+                raise _EmbeddingError(400, "Each input string must be non-empty.", param="input")
+            _validate_text(text)
+        encoded = tokenizer.encode_batch(inputs)
+        if any(row.overflowing for row in encoded):
+            raise _context_length_error()
+        rows = [row.ids for row in encoded]
+    elif all(isinstance(item, list) for item in inputs):
+        rows = inputs
+        vocab_size = tokenizer.get_vocab_size()
+        for row in rows:
+            if not row or any(type(i) is not int or not 0 <= i < vocab_size for i in row):
+                raise _EmbeddingError(
+                    400, "Each token array must contain valid E5 token IDs.", param="input",
+                )
+            if len(row) > MAX_TOKENS:
+                raise _context_length_error()
+    else:
+        raise _EmbeddingError(400, "Provide strings or arrays of E5 token IDs.", param="input")
+    return _infer(rows, session)
+
+
+def _context_length_error() -> _EmbeddingError:
+    return _EmbeddingError(
+        400, "Each model input may contain at most 512 tokens.",
+        param="input", code="context_length_exceeded",
+    )
+
+
+def _embed(payload: dict[str, Any], jobs: bool) -> dict[str, Any]:
+    encoding = _encoding_format(payload)
+    vectors, token_count = _jobs_embeddings(payload) if jobs else _standard_embeddings(payload)
+    data = []
+    for index, vector in enumerate(vectors):
+        values: str | list[float]
+        if encoding == "base64":
+            binary = vector.astype("<f4", copy=False).tobytes()
+            values = base64.b64encode(binary).decode("ascii")
+        else:
+            values = vector.tolist()
+        data.append({"object": "embedding", "index": index, "embedding": values})
     return {
         "object": "list",
         "data": data,
@@ -249,26 +316,33 @@ def embedding_router() -> APIRouter:
 
     router = APIRouter(lifespan=lifespan)
 
-    async def handle_embedding(request: Request) -> JSONResponse:
+    async def handle_embedding(request: Request, jobs: bool) -> JSONResponse:
         try:
-            batches, encoding = _parse_payload(await _read_payload(request))
-            return JSONResponse(await run_in_threadpool(_embed, batches, encoding))
+            payload = await _read_payload(request)
+            return JSONResponse(await run_in_threadpool(_embed, payload, jobs))
         except _EmbeddingError as exc:
             return exc.response()
         except Exception as exc:
             logger.error("Embedding inference failed (%s)", type(exc).__name__)
             return _EmbeddingError(500, "Embedding inference failed.").response()
 
-    @router.post("/v1/embeddings")
-    async def embeddings(request: Request) -> JSONResponse:
+    async def dispatch(request: Request, *, jobs: bool) -> JSONResponse:
         nonlocal active
         if active is not None and not active.done():
             return _EmbeddingError(
                 429, "The embedding model is busy. Retry shortly.", code="rate_limit_exceeded",
             ).response()
         # Keep the slot until the inference thread finishes, even if the caller disconnects.
-        active = asyncio.create_task(handle_embedding(request))
+        active = asyncio.create_task(handle_embedding(request, jobs))
         return await asyncio.shield(active)
+
+    @router.post("/v1/embeddings")
+    async def embeddings(request: Request) -> JSONResponse:
+        return await dispatch(request, jobs=False)
+
+    @router.post("/workflows/jobs/embeddings")
+    async def jobs_embeddings(request: Request) -> JSONResponse:
+        return await dispatch(request, jobs=True)
 
     @router.get("/v1/models")
     async def models() -> dict[str, Any]:

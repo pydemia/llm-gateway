@@ -262,6 +262,7 @@ class CodexRunner:
 
     def command(
         self, directory: Path, schema: Path, *, model: str | None = None,
+        effort: str | None = None, verbosity: str | None = None,
     ) -> list[str]:
         command = [
             self.binary,
@@ -282,7 +283,7 @@ class CodexRunner:
             str(schema),
         ]
         overrides: dict[str, Any] = {
-            "model_reasoning_effort": self.effort,
+            "model_reasoning_effort": effort or self.effort,
             "model_instructions_file": str(Path(__file__).with_name("instructions.md")),
             "features.shell_tool": False,
             "features.shell_snapshot": False,
@@ -299,6 +300,8 @@ class CodexRunner:
             "project_doc_max_bytes": 0,
             "skills.max_context_tokens": 1,
         }
+        if verbosity is not None:
+            overrides["model_verbosity"] = verbosity
         for name, value in overrides.items():
             command.extend(("-c", name + "=" + json.dumps(value)))
         return [*command, "-"]
@@ -324,7 +327,10 @@ class CodexRunner:
             directory = Path(temporary)
             schema = directory / "output.json"
             schema.write_text(json.dumps(prepared.output_schema), encoding="utf-8")
-            command = self.command(directory, schema, model=model)
+            command = self.command(
+                directory, schema, model=model, effort=prepared.reasoning_effort,
+                verbosity=prepared.verbosity,
+            )
             allowed_environment = _CHILD_ENVIRONMENT
             options: dict[str, Any] = {"start_new_session": True}
             if sys.platform == "win32":
